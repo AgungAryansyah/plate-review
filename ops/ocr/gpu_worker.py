@@ -18,6 +18,7 @@ class Recognizer:
     def __init__(self, name, models):
         import onnxruntime as ort
         import yaml
+        ort.preload_dlls()
         folder = models / MODELS[name]
         model = folder / 'inference.onnx'
         config = folder / 'inference.yml'
