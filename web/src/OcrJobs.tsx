@@ -57,28 +57,52 @@ export function ModelSelector({ settings, model, setModel }: { settings: ModelSe
   return <label>OCR model <select aria-label="OCR model" value={model} disabled={!settings} onChange={(event) => setModel(event.target.value)}>{settings?.models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>;
 }
 
-function JobStatus({ result }: { result: OcrResult | null }) {
-  if (!result?.job) return <span>Not queued</span>;
-  const job = result.job;
-  return <span>{result.model || job.model || "OCR"} · {job.status} · {job.phase || job.status} · {Math.round((job.progress ?? 0) * 100)}% · {job.completed ?? 0}/{job.total ?? 0} · {Math.round(job.elapsed_seconds ?? 0)}s elapsed · ETA {job.eta_seconds == null ? "unknown" : `${Math.round(job.eta_seconds)}s`}{job.error && ` · ${job.error}`}{result.stale && " · Results out of date"}</span>;
+function formatDuration(seconds: number | null | undefined) {
+  if (seconds == null || !Number.isFinite(seconds)) return "Unknown";
+  const value = Math.max(0, Math.round(seconds));
+  if (value < 60) return `${value}s`;
+  return `${Math.floor(value / 60)}m ${String(value % 60).padStart(2, "0")}s`;
 }
 
-export function OcrQueue({ clips, models }: { clips: BoxClip[]; models: ReturnType<typeof useOcrModels> }) {
+function jobState(result: OcrResult | null | undefined) {
+  if (result === undefined) return "loading";
+  if (result === null) return "unavailable";
+  if (result.stale) return "stale";
+  return result.job?.status ?? "waiting";
+}
+
+function JobStatus({ result }: { result: OcrResult | null | undefined }) {
+  const state = jobState(result);
+  const labels: Record<string, string> = { loading: "Loading", unavailable: "Status unavailable", waiting: "Not queued", queued: "Queued", running: "Running", complete: "Complete", failed: "Failed", stale: "Results out of date" };
+  const job = result?.job;
+  const percent = Math.max(0, Math.min(100, Math.round((job?.progress ?? 0) * 100)));
+  return <div className="ocr-job-status"><div className="ocr-job-status-head"><span className={`ocr-state ocr-state-${state}`}>{labels[state] ?? state}</span>{job && <strong>{percent}%</strong>}</div>
+    {job && <><progress aria-label="OCR progress" max="100" value={percent} /><div className="ocr-job-phase">{job.phase || job.status}</div><div className="ocr-job-metrics"><span>{job.total > 0 ? `${job.completed ?? 0} / ${job.total} completed` : "Total unknown"}</span><span>Elapsed {formatDuration(job.elapsed_seconds)}</span><span>ETA {formatDuration(job.eta_seconds)}</span></div>{job.error && <p className="ocr-job-error" role="alert">{job.error}</p>}</>}
+  </div>;
+}
+
+export function OcrQueue({ clips, models, onOpenClip }: { clips: BoxClip[]; models: ReturnType<typeof useOcrModels>; onOpenClip: (clip: BoxClip) => void }) {
   const eligible = clips.filter((clip) => clip.status === "complete");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [results, setResults] = useState<Record<string, OcrResult>>({});
+  const [filter, setFilter] = useState("all");
+  const [results, setResults] = useState<Record<string, OcrResult | null>>({});
+  const modelRef = useRef(models.model);
+  modelRef.current = models.model;
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const refresh = useCallback(async () => {
     if (!models.model) return;
-    const items = await Promise.all(eligible.map(async (clip) => {
-      try { return [clip.id, await api<OcrResult>(`/api/boxes/clips/${encodeURIComponent(clip.id)}/ocr?model=${encodeURIComponent(models.model)}`)] as const; }
-      catch { return null; }
-    }));
-    setResults(Object.fromEntries(items.filter((item): item is NonNullable<typeof item> => item !== null)));
+    try {
+      const statuses = await api<Record<string, OcrResult>>(`/api/boxes/ocr/statuses?model=${encodeURIComponent(models.model)}`);
+      if (modelRef.current === models.model) setResults(Object.fromEntries(eligible.map((clip) => [clip.id, statuses[clip.id] ?? null])));
+    } catch {
+      if (modelRef.current === models.model) setResults(Object.fromEntries(eligible.map((clip) => [clip.id, null])));
+    }
   }, [clips, models.model]);
+  useEffect(() => { setResults({}); }, [models.model]);
   useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 5000); return () => clearInterval(timer); }, [refresh]);
   const backlog = eligible.filter((clip) => { const item = results[clip.id]; return item && (!item.job || item.job.status === "failed" || item.stale); });
+  const counts = eligible.reduce<Record<string, number>>((all, clip) => { const state = jobState(results[clip.id]); all[state] = (all[state] ?? 0) + 1; return all; }, {});
   const run = async (ids: string[]) => {
     setBusy(true); setMessage(""); let done = 0; const failures: string[] = [];
     for (const id of ids) {
@@ -92,7 +116,11 @@ export function OcrQueue({ clips, models }: { clips: BoxClip[]; models: ReturnTy
   return <section className="ocr-queue"><div className="box-library-heading"><div><p className="eyebrow">TEXT RECOGNITION</p><h2>OCR jobs</h2><p>Queue segmented clips, then review each suggestion in the track editor.</p></div></div>
     <div className="ocr-model-controls"><ModelSelector settings={models.settings} model={models.model} setModel={models.setModel} /><button className="secondary-button" disabled={!models.model || models.model === models.settings?.default_model} onClick={() => void models.saveDefault()}>Set as default</button><span>Default: {models.settings?.models.find((item) => item.id === models.settings?.default_model)?.label ?? "Loading…"}</span>{models.error && <span role="alert">{models.error}</span>}</div>
     <div className="box-batch-actions"><button className="secondary-button" disabled={busy || !backlog.length} onClick={() => setSelected(new Set(backlog.map((clip) => clip.id)))}>Select backlog / failed</button><button className="primary-button" disabled={busy || !models.model || !selected.size} onClick={() => void run([...selected])}>Queue {selected.size} selected</button><button className="secondary-button" disabled={busy || !models.model || !backlog.length} onClick={() => void run(backlog.map((clip) => clip.id))}>Queue backlog / retry failed</button></div>
-    {message && <p role="status">{message}</p>}{eligible.length === 0 ? <p>No segmented clips available.</p> : <div className="ocr-job-list">{eligible.map((clip) => <label key={clip.id}><input type="checkbox" checked={selected.has(clip.id)} disabled={busy || ["queued", "running"].includes(results[clip.id]?.job?.status ?? "")} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(clip.id); else next.delete(clip.id); return next; })} /><strong>{clip.name}</strong><JobStatus result={results[clip.id] ?? null} /></label>)}</div>}</section>;
+    {message && <p role="status">{message}</p>}
+    {(counts.loading ?? 0) > 0 && <p role="status">Loading job statuses…</p>}
+    <div className="ocr-summary" aria-label="OCR job summary">{[["Running", counts.running], ["Queued", counts.queued], ["Complete", counts.complete], ["Need attention", (counts.failed ?? 0) + (counts.stale ?? 0) + (counts.unavailable ?? 0)], ["Not queued", counts.waiting]].map(([label, count]) => <div key={label}><strong>{count ?? 0}</strong><span>{label}</span></div>)}</div>
+    <label className="ocr-filter">Show jobs <select aria-label="Filter OCR jobs" value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">All jobs</option><option value="running">Running</option><option value="queued">Queued</option><option value="complete">Complete</option><option value="attention">Need attention</option><option value="waiting">Not queued</option></select></label>
+    {eligible.length === 0 ? <p>No segmented clips available.</p> : <div className="ocr-job-list">{eligible.filter((clip) => { const state = jobState(results[clip.id]); return filter === "all" || state === filter || (filter === "attention" && ["failed", "stale", "unavailable"].includes(state)); }).map((clip) => <article className="ocr-job-card" key={clip.id}><label className="ocr-job-name"><input type="checkbox" aria-label={`Select ${clip.name} for OCR`} checked={selected.has(clip.id)} disabled={busy || ["queued", "running"].includes(results[clip.id]?.job?.status ?? "")} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(clip.id); else next.delete(clip.id); return next; })} /><strong>{clip.name}</strong></label><JobStatus result={results[clip.id]} /><button className="secondary-button ocr-review-button" type="button" onClick={() => onOpenClip(clip)}>Review clip</button></article>)}</div>}</section>;
 }
 
 export function OcrTrack({ clipId, width, height, suggestion, stale, onAccept, onUnreadable }: { clipId: string; width: number; height: number; suggestion?: OcrSuggestion; stale: boolean; onAccept: (text: string) => void; onUnreadable: () => void }) {

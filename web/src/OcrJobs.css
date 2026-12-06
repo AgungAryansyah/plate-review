@@ -1,11 +1,31 @@
 .ocr-queue { margin-top: 2rem; padding: 1.25rem; border: 1px solid #343b47; border-radius: 12px; }
-.ocr-job-list { display: grid; gap: .5rem; margin-top: 1rem; }
-.ocr-job-list label { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
-.ocr-job-list label span { color: #a8b0be; font-size: .85rem; }
-.ocr-status { padding: .8rem; display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; font-size: .8rem; }
+.ocr-model-controls { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin-bottom: 1rem; }
+.ocr-model-controls label, .box-sidebar > label { display: flex; align-items: center; gap: .5rem; }
+.ocr-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: .6rem; margin: 1.25rem 0; }
+.ocr-summary > div { display: grid; gap: .2rem; padding: .8rem; border: 1px solid #343b47; border-radius: 8px; background: #191e27; }
+.ocr-summary strong { font-size: 1.4rem; }
+.ocr-summary span, .ocr-job-metrics { color: #a8b0be; font-size: .8rem; }
+.ocr-job-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: .7rem; }
+.ocr-job-card { padding: .9rem; border: 1px solid #343b47; border-radius: 8px; background: #191e27; min-width: 0; }
+.ocr-job-name { display: flex; align-items: flex-start; gap: .55rem; margin-bottom: .7rem; overflow-wrap: anywhere; }
+.ocr-job-status { display: grid; gap: .45rem; min-width: 0; }
+.ocr-job-status-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.ocr-state { display: inline-block; padding: .2rem .5rem; border-radius: 99px; background: #313947; color: #d2d9e3; font-size: .75rem; }
+.ocr-state-running { color: #9fd1ff; background: #173b5b; }
+.ocr-state-complete { color: #9ce2b8; background: #183d2c; }
+.ocr-state-failed, .ocr-state-unavailable, .ocr-state-stale { color: #ffb1a6; background: #542b2c; }
+.ocr-job-status progress { width: 100%; height: .5rem; accent-color: #58a6ff; }
+.ocr-job-phase { font-size: .85rem; overflow-wrap: anywhere; }
+.ocr-job-metrics { display: flex; gap: .4rem .8rem; flex-wrap: wrap; }
+.ocr-job-error { margin: 0; color: #ffb1a6; font-size: .8rem; overflow-wrap: anywhere; }
+.ocr-status { padding: .8rem; display: grid; gap: .6rem; font-size: .8rem; }
 .ocr-suggestion { grid-column: 1 / -1; display: grid; gap: .4rem; font-size: .78rem; }
 .ocr-suggestion button, .ocr-status button { margin-right: .4rem; }
 .ocr-crops { display: flex; flex-wrap: wrap; gap: .35rem; }
 .ocr-crops svg { width: 110px; height: 48px; background: #111; }
-.ocr-model-controls { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin-bottom: 1rem; }
-.ocr-model-controls label, .box-sidebar > label { display: flex; align-items: center; gap: .5rem; }
+.ocr-view-nav { display: flex; gap: .5rem; margin-bottom: 1.5rem; border-bottom: 1px solid #343b47; }
+.ocr-view-nav button { padding: .75rem 1rem; color: #a8b0be; background: transparent; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
+.ocr-view-nav button[aria-pressed="true"] { color: #f0f4fa; border-bottom-color: #58a6ff; }
+.ocr-queue { margin-top: 0; }
+.ocr-filter { display: flex; gap: .5rem; align-items: center; margin-bottom: .8rem; }
+.ocr-review-button { margin-top: .75rem; }
