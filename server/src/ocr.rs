@@ -100,6 +100,60 @@ pub async fn get(
     }
     Ok(Json(view(&state, &id, &model).await?))
 }
+pub async fn statuses(
+    State(state): State<AppState>,
+    Extension(_user): Extension<UserView>,
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let model = match query.model {
+        Some(m) => m,
+        None => default_model(&state).await?,
+    };
+    if model != LEGACY {
+        valid_model(&model)?;
+    }
+    Ok(Json(status_map(&state.pool, &root(&state), &model).await?))
+}
+
+async fn status_map(
+    pool: &sqlx::SqlitePool,
+    queue_root: &std::path::Path,
+    model: &str,
+) -> Result<Value, ApiError> {
+    let rows = sqlx::query("SELECT c.id AS clip_id,c.source_hash AS current_hash,c.tracks_json,c.meta_json, EXISTS(SELECT 1 FROM box_jobs b WHERE b.clip_id=c.id AND b.status='complete') AS segmented,j.id AS job_id,j.status,j.source_hash,j.track_fingerprint,j.error FROM box_clips c LEFT JOIN ocr_jobs j ON j.rowid=(SELECT rowid FROM ocr_jobs WHERE clip_id=c.id AND model=? ORDER BY created_at_ms DESC,rowid DESC LIMIT 1)")
+        .bind(model).fetch_all(pool).await.map_err(ApiError::internal)?;
+    let mut result = serde_json::Map::new();
+    for row in rows {
+        let clip_id: String = row.get("clip_id");
+        let Some(job_id) = row.get::<Option<String>, _>("job_id") else {
+            result.insert(
+                clip_id,
+                json!({"model":model,"job":null,"suggestions":[],"stale":false}),
+            );
+            continue;
+        };
+        let status: String = row.get("status");
+        let mut progress = tokio::fs::read(queue_root.join(&job_id).join("status.json")).await.ok().and_then(|v| serde_json::from_slice::<Value>(&v).ok()).filter(Value::is_object).unwrap_or_else(|| json!({"phase":"queued","progress":0,"completed":0,"total":0,"elapsed_seconds":0,"eta_seconds":null,"error":null}));
+        progress["id"] = json!(job_id);
+        progress["status"] = json!(status);
+        progress["model"] = json!(model);
+        let error: Option<String> = row.get("error");
+        if error.is_some() {
+            progress["error"] = json!(error);
+        }
+        let current_hash: Option<String> = row.get("current_hash");
+        let tracks: String = row.get("tracks_json");
+        let stale = row.get::<i64, _>("segmented") == 0
+            || row.get::<Option<String>, _>("meta_json").is_none()
+            || current_hash.as_deref() != Some(row.get::<String, _>("source_hash").as_str())
+            || fingerprint(&tracks) != row.get::<String, _>("track_fingerprint");
+        result.insert(
+            clip_id,
+            json!({"model":model,"job":progress,"suggestions":[],"stale":stale}),
+        );
+    }
+    Ok(Value::Object(result))
+}
 async fn view(state: &AppState, id: &str, model: &str) -> Result<Value, ApiError> {
     let row = sqlx::query("SELECT id,status,source_hash,track_fingerprint,result_json,error FROM ocr_jobs WHERE clip_id=? AND model=? ORDER BY created_at_ms DESC,rowid DESC LIMIT 1")
         .bind(id).bind(model).fetch_optional(&state.pool).await.map_err(ApiError::internal)?;
@@ -287,6 +341,40 @@ async fn tick(state: &AppState) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bulk_status_selects_latest_per_model_and_detects_stale_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect(&dir.path().join("test.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users(id,username,password_hash,role,created_at_ms) VALUES('u','user','hash','reviewer',1)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO box_clips(id,source_video_id,export_job_id,name,relative_path,bytes,duration_ms,created_at_ms,source_hash,meta_json,tracks_json) VALUES('clip','source','export','clip.mp4','clip.mp4',1,1,1,'hash','{}','[]'),('empty','source','export','empty.mp4','empty.mp4',1,1,1,NULL,NULL,'[]')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO box_jobs(id,clip_id,requested_by,status,source_hash,created_at_ms) VALUES('seg','clip','u','complete','hash',1)").execute(&pool).await.unwrap();
+        let insert = "INSERT INTO ocr_jobs(id,clip_id,status,source_hash,track_fingerprint,request_json,created_at_ms,model) VALUES(?,'clip','complete','hash',?,'{}',?,?)";
+        for (id, fp, time, model) in [
+            ("old", fingerprint("[]"), 1, MODELS[0]),
+            ("new", "wrong".into(), 2, MODELS[0]),
+            ("other", fingerprint("[]"), 3, MODELS[1]),
+        ] {
+            sqlx::query(insert)
+                .bind(id)
+                .bind(fp)
+                .bind(time)
+                .bind(model)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let medium = status_map(&pool, dir.path(), MODELS[0]).await.unwrap();
+        assert_eq!(medium["clip"]["job"]["id"], "new");
+        assert_eq!(medium["clip"]["stale"], true);
+        assert!(medium["empty"]["job"].is_null());
+        let small = status_map(&pool, dir.path(), MODELS[1]).await.unwrap();
+        assert_eq!(small["clip"]["job"]["id"], "other");
+        assert_eq!(small["clip"]["stale"], false);
+        assert_eq!(small["clip"]["suggestions"], json!([]));
+    }
 
     #[tokio::test]
     async fn queue_allows_one_active_job_per_clip_and_model() {
