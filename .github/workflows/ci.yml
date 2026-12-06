@@ -34,5 +34,9 @@ jobs:
         working-directory: web
       - run: python3 -m py_compile ops/sam/*.py
       - run: python3 -m unittest discover -s ops/sam -p 'test_*.py'
+      - name: Install OCR test dependency
+        run: python3 -m pip install numpy
+      - run: python3 -m py_compile ops/ocr/*.py
+      - run: python3 -m unittest discover -s ops/ocr -p 'test_*.py'
       - name: Build deployment container
         run: docker build -t plate-review:ci .
