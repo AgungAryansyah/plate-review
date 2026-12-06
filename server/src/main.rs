@@ -140,6 +140,10 @@ async fn serve() -> Result<()> {
     };
     let api = Router::new()
         .route("/api/boxes/clips", get(boxes::list))
+        .route(
+            "/api/boxes/ocr/models",
+            get(ocr::models).put(ocr::set_model),
+        )
         .route("/api/boxes/clips/{id}", get(boxes::get))
         .route(
             "/api/boxes/clips/{id}/stream",
