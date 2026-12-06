@@ -148,6 +148,11 @@ def main():
                 atomic(status_path, {'status': 'failed', 'phase': 'failed', 'completed': 0, 'total': 0,
                        'progress': 0., 'elapsed_seconds': 0., 'eta_seconds': None,
                        'error': 'GPU worker stopped before completing the job'})
+        def heartbeat():
+            while True:
+                atomic(args.queue / 'heartbeat.json', {'time': time.time(), 'paused': (args.queue / 'PAUSED').exists()})
+                time.sleep(5)
+        threading.Thread(target=heartbeat, daemon=True).start()
         while True:
             if not (args.queue / 'PAUSED').exists():
                 for ready in sorted(args.queue.glob('*/READY')):
