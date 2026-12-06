@@ -10,7 +10,7 @@ export interface BoxClip {
   status: BoxClipStatus;
   progress: number;
   error: string | null;
-  review_state: "need_label" | "complete";
+  review_state: "need_label" | "complete" | "closed_without_export";
 }
 
 export interface BoxDoneResult {

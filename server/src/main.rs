@@ -6,6 +6,7 @@ mod config;
 mod db;
 mod exports;
 mod media;
+mod ocr;
 mod review;
 
 use anyhow::{Context, Result};
@@ -148,6 +149,9 @@ async fn serve() -> Result<()> {
         .route("/api/boxes/clips/{id}/segment", post(boxes::segment))
         .route("/api/boxes/clips/{id}/review", put(boxes::save))
         .route("/api/boxes/clips/{id}/done", post(boxes::done))
+        .route("/api/boxes/clips/{id}/close", post(boxes::close))
+        .route("/api/boxes/clips/{id}/reopen", post(boxes::reopen))
+        .route("/api/boxes/clips/{id}/ocr", get(ocr::get).post(ocr::queue))
         .route("/api/boxes/clips/{id}/export", get(boxes::export))
         .route("/api/videos", get(review::list_videos))
         .route("/api/videos/{id}", get(review::get_video))
@@ -202,6 +206,7 @@ async fn serve() -> Result<()> {
         .with_state(state.clone());
     tokio::spawn(exports::worker(state.clone()));
     tokio::spawn(boxes::worker(state.clone()));
+    tokio::spawn(ocr::worker(state.clone()));
     let listener = TcpListener::bind(settings.bind)
         .await
         .with_context(|| format!("Cannot bind to {}", settings.bind))?;

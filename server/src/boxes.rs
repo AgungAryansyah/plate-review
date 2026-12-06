@@ -204,7 +204,7 @@ async fn latest_job(state: &AppState, id: &str) -> Result<Option<Job>, ApiError>
 }
 async fn clip(state: &AppState, id: &str) -> Result<Clip, ApiError> {
     let r = sqlx::query(
-        "SELECT id,source_video_id,export_job_id,name,bytes,duration_ms,reviewed_at_ms FROM box_clips WHERE id=?",
+        "SELECT id,source_video_id,export_job_id,name,bytes,duration_ms,reviewed_at_ms,closed_without_export FROM box_clips WHERE id=?",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -225,7 +225,9 @@ async fn clip(state: &AppState, id: &str) -> Result<Clip, ApiError> {
             .unwrap_or_else(|| "unsegmented".into()),
         progress: job.as_ref().map(|j| j.progress).unwrap_or(0.),
         error: job.and_then(|j| j.error),
-        review_state: if r.get::<Option<i64>, _>("reviewed_at_ms").is_some() {
+        review_state: if r.get::<i64, _>("closed_without_export") != 0 {
+            "closed_without_export"
+        } else if r.get::<Option<i64>, _>("reviewed_at_ms").is_some() {
             "complete"
         } else {
             "need_label"
@@ -233,7 +235,7 @@ async fn clip(state: &AppState, id: &str) -> Result<Clip, ApiError> {
         .into(),
     })
 }
-async fn source_path(state: &AppState, id: &str) -> Result<PathBuf, ApiError> {
+pub(crate) async fn source_path(state: &AppState, id: &str) -> Result<PathBuf, ApiError> {
     let relative =
         sqlx::query_scalar::<_, String>("SELECT relative_path FROM box_clips WHERE id=?")
             .bind(id)
@@ -300,7 +302,7 @@ async fn probe(path: &FsPath) -> Result<Meta, ApiError> {
     }
     Ok(meta)
 }
-async fn detail(state: &AppState, id: &str) -> Result<Detail, ApiError> {
+pub(crate) async fn detail(state: &AppState, id: &str) -> Result<Detail, ApiError> {
     let row = sqlx::query(
         "SELECT meta_json,tracks_json,review_json,settings_json,revision FROM box_clips WHERE id=?",
     )
@@ -458,7 +460,7 @@ pub async fn save(
     validate_settings(&body.settings)?;
     let d = detail(&state, &id).await?;
     let choices = validate_review(&d, &mut body.tracks)?;
-    let update=sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=NULL,revision=revision+1 WHERE id=? AND revision=?")
+    let update=sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=NULL,closed_without_export=0,revision=revision+1 WHERE id=? AND revision=?")
         .bind(serde_json::to_string(&choices).map_err(ApiError::internal)?).bind(serde_json::to_string(&body.settings).map_err(ApiError::internal)?).bind(&id).bind(body.expected_revision).execute(&state.pool).await.map_err(ApiError::internal)?;
     if update.rows_affected() == 0 {
         return Err(ApiError::conflict(
@@ -533,7 +535,7 @@ pub async fn done(
             "Include at least one box, enter its plate text, and keep detections after filtering",
         ));
     }
-    let update = sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=NULL,revision=revision+1 WHERE id=? AND revision=?")
+    let update = sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=NULL,closed_without_export=0,revision=revision+1 WHERE id=? AND revision=?")
         .bind(serde_json::to_string(&choices).map_err(ApiError::internal)?)
         .bind(serde_json::to_string(&body.settings).map_err(ApiError::internal)?)
         .bind(&id).bind(body.expected_revision).execute(&state.pool).await.map_err(ApiError::internal)?;
@@ -601,13 +603,15 @@ pub async fn done(
     if had_previous {
         let _ = tokio::fs::remove_dir_all(previous).await;
     }
-    sqlx::query("UPDATE box_clips SET reviewed_at_ms=? WHERE id=? AND revision=?")
-        .bind(now_ms())
-        .bind(&id)
-        .bind(revision)
-        .execute(&state.pool)
-        .await
-        .map_err(ApiError::internal)?;
+    sqlx::query(
+        "UPDATE box_clips SET reviewed_at_ms=?,closed_without_export=0 WHERE id=? AND revision=?",
+    )
+    .bind(now_ms())
+    .bind(&id)
+    .bind(revision)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
     Ok(Json(DoneResult {
         clip: detail(&state, &id).await?,
         saved_to: format!("dataset-exports/{folder_name}"),
@@ -632,7 +636,7 @@ fn safe_stem(name: &str, id: &str) -> String {
     format!("{}-{}", safe.trim_matches('_'), &id[..id.len().min(8)])
 }
 
-fn sha256(path: &FsPath) -> anyhow::Result<String> {
+pub(crate) fn sha256(path: &FsPath) -> anyhow::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0; 1024 * 1024];
@@ -941,6 +945,9 @@ pub async fn export(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let d = detail(&state, &id).await?;
+    if d.clip.review_state == "closed_without_export" {
+        return Err(ApiError::conflict("Reopen the clip before exporting"));
+    }
     let source = source_path(&state, &id).await?;
     let chosen: Vec<_> = d
         .tracks
@@ -1221,4 +1228,66 @@ mod tests {
             .unwrap();
         assert_eq!(actual, raw);
     }
+}
+
+#[derive(Deserialize)]
+pub struct CompletionBody {
+    expected_revision: i64,
+}
+
+pub async fn close(
+    State(state): State<AppState>,
+    Extension(_user): Extension<UserView>,
+    Path(id): Path<String>,
+    Json(mut body): Json<SaveBody>,
+) -> Result<Json<Detail>, ApiError> {
+    validate_settings(&body.settings)?;
+    let current = detail(&state, &id).await?;
+    if current.clip.status != "complete" {
+        return Err(ApiError::conflict(
+            "Wait for segmentation to finish before closing this clip",
+        ));
+    }
+    let choices = validate_review(&current, &mut body.tracks)?;
+    let updated = sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=?,closed_without_export=1,revision=revision+1 WHERE id=? AND revision=?")
+        .bind(serde_json::to_string(&choices).map_err(ApiError::internal)?)
+        .bind(serde_json::to_string(&body.settings).map_err(ApiError::internal)?)
+        .bind(now_ms()).bind(&id).bind(body.expected_revision).execute(&state.pool).await.map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::conflict(
+            "This clip was updated in another session. Reload before continuing.",
+        ));
+    }
+    Ok(Json(detail(&state, &id).await?))
+}
+
+pub async fn reopen(
+    State(state): State<AppState>,
+    Extension(_user): Extension<UserView>,
+    Path(id): Path<String>,
+    Json(body): Json<CompletionBody>,
+) -> Result<Json<Detail>, ApiError> {
+    set_completion(state, id, body.expected_revision, false).await
+}
+
+async fn set_completion(
+    state: AppState,
+    id: String,
+    revision: i64,
+    closed: bool,
+) -> Result<Json<Detail>, ApiError> {
+    let current = detail(&state, &id).await?;
+    if closed && current.clip.status != "complete" {
+        return Err(ApiError::conflict(
+            "Wait for segmentation to finish before closing this clip",
+        ));
+    }
+    let updated = sqlx::query("UPDATE box_clips SET reviewed_at_ms=?,closed_without_export=0,revision=revision+1 WHERE id=? AND revision=?")
+        .bind(closed.then(now_ms)).bind(&id).bind(revision).execute(&state.pool).await.map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::conflict(
+            "This clip was updated in another session. Reload before continuing.",
+        ));
+    }
+    Ok(Json(detail(&state, &id).await?))
 }
