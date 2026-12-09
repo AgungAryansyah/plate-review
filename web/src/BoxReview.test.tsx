@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import BoxReview from "./BoxReview";
@@ -9,6 +9,77 @@ function response(body: unknown) { return { ok: true, status: 200, json: async (
 
 describe("Plate boxes", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it("preserves candidate edits across screens and saves accepted OCR with the current revision", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const reviewClip = { ...clip, id: "clip-candidate-review", name: "candidate-review.mp4" };
+    const reviewDetail = { ...detail, clip: reviewClip, tracks: [detail.tracks[0], { ...detail.tracks[0], id: "box-02" }] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([reviewClip]);
+      if (path === "/api/boxes/ocr/models") return response({ models: [{ id: "model-1", label: "Model 1" }], default_model: "model-1" });
+      if (path.includes("/ocr?")) return response({ job: null, stale: false, suggestions: [{ id: "box-01", text: "B 123 CD", confidence: 0.95, crops: [] }] });
+      if (path.endsWith("/review") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return response({ ...reviewDetail, revision: 8, tracks: reviewDetail.tracks.map((track) => ({ ...track, ...body.tracks.find((item: { id: string }) => item.id === track.id) })) });
+      }
+      return response(reviewDetail);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /candidate-review\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    await screen.findByText("OCR: B 123 CD · 95%");
+    const firstCandidate = screen.getByRole("textbox", { name: "Plate text for box box-01" }).closest("article")!;
+    const secondCandidate = screen.getByRole("textbox", { name: "Plate text for box box-02" }).closest("article")!;
+    expect(within(secondCandidate).getByText("OCR suggestion unavailable")).toBeInTheDocument();
+    expect(within(secondCandidate).getByRole("button", { name: "Accept suggestion" })).toBeDisabled();
+    expect(within(secondCandidate).getByRole("img", { name: "Candidate box-02 at frame 0" })).toBeInTheDocument();
+    await user.click(within(firstCandidate).getByRole("button", { name: "Accept suggestion" }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
+    expect(screen.getByRole("checkbox", { name: "Include box box-01" })).toBeChecked();
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-02" }), "D 456 EF");
+
+    await user.click(screen.getByRole("button", { name: /Back to clip editor/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-02" })).toHaveValue("D 456 EF");
+    await user.click(screen.getByRole("button", { name: "Save review" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      "/api/boxes/clips/clip-candidate-review/review",
+      expect.objectContaining({ method: "PUT", body: JSON.stringify({ expected_revision: 7, tracks: [
+        { id: "box-01", selected: true, plate_text: "B 123 CD" },
+        { id: "box-02", selected: true, plate_text: "D 456 EF" },
+      ], settings: detail.settings }) }),
+    ));
+  });
+
+  it("retains candidate text after a failed save and opens its frame in the clip editor", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const reviewClip = { ...clip, id: "clip-failed-save", name: "failed-save.mp4" };
+    const track = { ...detail.tracks[0], detections: detail.tracks[0].detections.map((item) => ({ ...item, frame: item.frame + 10, timestamp_ms: item.timestamp_ms + 400 })) };
+    const reviewDetail = { ...detail, clip: reviewClip, tracks: [track] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([reviewClip]);
+      if (path.endsWith("/review") && init?.method === "PUT") return { ok: false, status: 409, json: async () => ({ error: "Review has changed" }) } as Response;
+      return response(reviewDetail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /failed-save\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 789 XY");
+    await user.click(screen.getByRole("button", { name: "Save review" }));
+    expect(await screen.findByText("Review has changed")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 789 XY");
+    await user.click(screen.getByRole("button", { name: "View in clip" }));
+    expect(screen.getByRole("slider", { name: "Clip timeline" })).toHaveValue("400");
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 789 XY");
+  });
 
   it("starts with clip selection and does not load video or segment until requested", async () => {
     const initialDetail = { ...detail, clip: { ...clip, status: "unsegmented" } };
