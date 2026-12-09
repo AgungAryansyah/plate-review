@@ -344,6 +344,45 @@ describe("Plate boxes", () => {
     expect(filterSpy).toHaveBeenCalledTimes(2);
   });
 
+  it("paginates large candidate lists and restores page and scroll position on return", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const manyTracks = Array.from({ length: 30 }, (_, index) => ({
+      ...detail.tracks[0],
+      id: `box-${String(index + 1).padStart(2, "0")}`,
+      detections: detail.tracks[0].detections.map((item) => ({ ...item, timestamp_ms: item.timestamp_ms + index * 40 })),
+    }));
+    const largeDetail = { ...detail, tracks: manyTracks };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(largeDetail)));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(screen.getAllByRole("textbox", { name: /Plate text for box/ })).toHaveLength(24);
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+
+    const reviewRegion = screen.getByRole("region", { name: "Plate candidate review" });
+    expect(within(reviewRegion).getAllByRole("article")).toHaveLength(24);
+    expect(within(screen.getByRole("navigation", { name: "Candidate pages" })).getByText("Page 1 of 2 · 1–24 of 30")).toBeInTheDocument();
+
+    await user.click(within(screen.getByRole("navigation", { name: "Candidate pages" })).getByRole("button", { name: "Next page" }));
+    expect(within(reviewRegion).getAllByRole("article")).toHaveLength(6);
+    expect(within(screen.getByRole("navigation", { name: "Candidate pages" })).getByText("Page 2 of 2 · 25–30 of 30")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-26" })).toBeInTheDocument();
+
+    reviewRegion.scrollTop = 190;
+    const card26 = screen.getByRole("textbox", { name: "Plate text for box box-26" }).closest("article")!;
+    await user.click(within(card26).getByRole("button", { name: "View in clip" }));
+
+    await user.click(screen.getByRole("button", { name: "Prev" }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Return to candidate review" }));
+    const restoredRegion = screen.getByRole("region", { name: "Plate candidate review" });
+    expect(restoredRegion.scrollTop).toBe(190);
+    expect(within(screen.getByRole("navigation", { name: "Candidate pages" })).getByText("Page 2 of 2 · 25–30 of 30")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-26" }).closest("article")).toHaveClass("focused");
+  });
+
   it("clears a prior storage warning after Done completes and clears the draft", async () => {
     vi.stubGlobal("localStorage", {
       getItem: () => null,

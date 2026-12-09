@@ -7,6 +7,8 @@ import type { BoxClip, BoxClipDetail, BoxDoneResult, BoxSettings, BoxTrack, Dete
 import "./BoxReview.css";
 import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, useOcr, useOcrModels } from "./OcrJobs";
 
+const CANDIDATES_PER_PAGE = 24;
+
 function clock(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -68,7 +70,10 @@ export default function BoxReview({
   const ocr = useOcr(detail?.clip.id ?? null, ocrModels.model);
   const [tracksExpanded, setTracksExpanded] = useState(false);
   const [returnToCandidates, setReturnToCandidates] = useState(false);
-  const candidateReturn = useRef<{ trackId: string | null; scrollTop: number; windowY: number } | null>(null);
+  const [candidatePage, setCandidatePage] = useState(0);
+  const candidateReturn = useRef<{ trackId: string | null; page: number; scrollTop: number; windowY: number } | null>(null);
+  const pendingRestoreReturn = useRef(false);
+  const pendingFocusTrack = useRef<{ trackId: string; focusInput: boolean; selectInput: boolean; block: ScrollLogicalPosition } | null>(null);
   const candidateScreenRef = useRef<HTMLElement>(null);
   const [selectedTrack, setSelectedTrack] = useState<string | null>(null);
   const [settings, setSettings] = useState<BoxSettings>({ min_confidence: 0.45, jitter_px: 3, smoothing_radius: 2, minimum_frames: 2, max_area_fraction: 0.08, max_size_ratio: 3 });
@@ -151,6 +156,13 @@ export default function BoxReview({
   }, [zoom]);
   const focusTrackInput = useCallback((trackId: string) => {
     setSelectedTrack(trackId);
+    const index = tracks.findIndex((track) => track.id === trackId);
+    const targetPage = index >= 0 ? Math.floor(index / CANDIDATES_PER_PAGE) : 0;
+    if (targetPage !== Math.min(candidatePage, Math.max(0, Math.ceil(tracks.length / CANDIDATES_PER_PAGE) - 1))) {
+      pendingFocusTrack.current = { trackId, focusInput: true, selectInput: false, block: "center" };
+      setCandidatePage(targetPage);
+      return;
+    }
     trackRowRefs.current[trackId]?.scrollIntoView?.({ block: "center" });
     const input = trackInputRefs.current[trackId];
     if (input && !input.disabled) {
@@ -158,7 +170,7 @@ export default function BoxReview({
       const len = input.value.length;
       input.setSelectionRange?.(len, len);
     }
-  }, []);
+  }, [candidatePage, tracks]);
   const onStagePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     const pointerButton = (event as ReactPointerEvent<HTMLDivElement> & { button?: number }).button;
     if (zoom <= 1 || (pointerButton !== undefined && pointerButton !== 0)) return;
@@ -244,6 +256,13 @@ export default function BoxReview({
     () => new Map((ocr.result?.suggestions ?? []).map((item) => [item.id, item])),
     [ocr.result],
   );
+  const totalCandidatePages = Math.max(1, Math.ceil(tracks.length / CANDIDATES_PER_PAGE));
+  const safeCandidatePage = Math.min(candidatePage, totalCandidatePages - 1);
+  const candidatePageStart = safeCandidatePage * CANDIDATES_PER_PAGE;
+  const pagedTracks = useMemo(
+    () => tracks.slice(candidatePageStart, candidatePageStart + CANDIDATES_PER_PAGE),
+    [candidatePageStart, tracks],
+  );
   const jobIsActive = detail?.clip.status === "queued" || detail?.clip.status === "running";
   const persistDraft = (id: string, draft: BoxDraft) => {
     liveDrafts.current[id] = draft;
@@ -328,7 +347,10 @@ export default function BoxReview({
       activeClip.current = null;
       setTracksExpanded(false);
       setReturnToCandidates(false);
+      setCandidatePage(0);
       candidateReturn.current = null;
+      pendingRestoreReturn.current = false;
+      pendingFocusTrack.current = null;
       setReviewMessage("");
       setDraftConflict(null);
       setInvalidDraft(false);
@@ -336,10 +358,28 @@ export default function BoxReview({
     }
   }, [detail]);
   useLayoutEffect(() => {
-    if (!tracksExpanded || !candidateScreenRef.current || !candidateReturn.current) return;
-    candidateScreenRef.current.scrollTop = candidateReturn.current.scrollTop;
-    if (candidateReturn.current.windowY || window.scrollY) window.scrollTo(0, candidateReturn.current.windowY);
-  }, [tracksExpanded]);
+    if (pendingRestoreReturn.current && tracksExpanded && candidateScreenRef.current && candidateReturn.current) {
+      pendingRestoreReturn.current = false;
+      candidateScreenRef.current.scrollTop = candidateReturn.current.scrollTop;
+      if (candidateReturn.current.windowY || window.scrollY) window.scrollTo(0, candidateReturn.current.windowY);
+    }
+    const pendingFocus = pendingFocusTrack.current;
+    if (pendingFocus) {
+      pendingFocusTrack.current = null;
+      trackRowRefs.current[pendingFocus.trackId]?.scrollIntoView?.({ block: pendingFocus.block });
+      if (pendingFocus.focusInput) {
+        const input = trackInputRefs.current[pendingFocus.trackId];
+        if (input && !input.disabled) {
+          input.focus();
+          if (pendingFocus.selectInput) input.select();
+          else {
+            const len = input.value.length;
+            input.setSelectionRange?.(len, len);
+          }
+        }
+      }
+    }
+  }, [safeCandidatePage, tracksExpanded]);
   useEffect(() => {
     onDetailChange?.(!!detail, detail?.clip.name ?? null);
   }, [detail, onDetailChange]);
@@ -363,9 +403,15 @@ export default function BoxReview({
     const baseIndex = currentIndex === -1 ? (delta > 0 ? -1 : 0) : currentIndex;
     const nextIndex = (baseIndex + delta + tracks.length) % tracks.length;
     const nextId = tracks[nextIndex].id;
+    const targetPage = Math.floor(nextIndex / CANDIDATES_PER_PAGE);
     setSelectedTrack(nextId);
-    trackRowRefs.current[nextId]?.scrollIntoView?.({ block: "nearest" });
     seekToTrack(nextId);
+    if (targetPage !== safeCandidatePage) {
+      pendingFocusTrack.current = { trackId: nextId, focusInput, selectInput: true, block: "nearest" };
+      setCandidatePage(targetPage);
+      return;
+    }
+    trackRowRefs.current[nextId]?.scrollIntoView?.({ block: "nearest" });
     if (focusInput) {
       const input = trackInputRefs.current[nextId];
       if (input && !input.disabled) {
@@ -373,18 +419,26 @@ export default function BoxReview({
         input.select();
       }
     }
-  }, [seekToTrack, selectedTrack, tracks]);
+  }, [safeCandidatePage, seekToTrack, selectedTrack, tracks]);
+
+  const changeCandidatePage = useCallback((nextPage: number) => {
+    const clamped = Math.max(0, Math.min(totalCandidatePages - 1, nextPage));
+    pendingRestoreReturn.current = false;
+    setCandidatePage(clamped);
+    if (tracksExpanded && candidateScreenRef.current) candidateScreenRef.current.scrollTop = 0;
+  }, [totalCandidatePages, tracksExpanded]);
 
   const closeCandidateScreen = useCallback((trackId: string | null = selectedTrack, rememberPosition = returnToCandidates) => {
     if (rememberPosition && candidateScreenRef.current) {
       candidateReturn.current = {
         trackId,
+        page: safeCandidatePage,
         scrollTop: candidateScreenRef.current.scrollTop,
         windowY: window.scrollY,
       };
     }
     setTracksExpanded(false);
-  }, [returnToCandidates, selectedTrack]);
+  }, [returnToCandidates, safeCandidatePage, selectedTrack]);
 
   const save = useCallback(async () => {
     if (!detail || draftConflict || invalidDraft || saving || finalizing) return false;
@@ -518,7 +572,7 @@ export default function BoxReview({
 
   const selectClip = useCallback((clip: BoxClip) => {
     activeClip.current = null; setDraftConflict(null); setInvalidDraft(false); setDraftWarning("");
-    setDetail(null); setTracksExpanded(false); setJobLogOpen(false); setCurrentMs(0); setPlaying(false); setVideoFailed(false);
+    setDetail(null); setTracksExpanded(false); setCandidatePage(0); setJobLogOpen(false); setCurrentMs(0); setPlaying(false); setVideoFailed(false);
     setFramePreview(false); setDecodedFrame(null); setShowBoxes(true); setZoom(1); setPan({ x: 0, y: 0 });
     void loadDetail(clip.id);
   }, [loadDetail]);
@@ -581,8 +635,13 @@ export default function BoxReview({
           event.preventDefault();
           const targetId = tracks[idx].id;
           setSelectedTrack(targetId);
-          trackRowRefs.current[targetId]?.scrollIntoView?.({ block: "nearest" });
           seekToTrack(targetId);
+          if (safeCandidatePage !== 0) {
+            pendingFocusTrack.current = { trackId: targetId, focusInput: false, selectInput: false, block: "nearest" };
+            setCandidatePage(0);
+          } else {
+            trackRowRefs.current[targetId]?.scrollIntoView?.({ block: "nearest" });
+          }
         }
         return;
       }
@@ -622,7 +681,7 @@ export default function BoxReview({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [closeCandidateScreen, currentMs, cycleTrack, detail, draftConflict, finalizing, focusTrackInput, invalidDraft, jobIsActive, jobLogOpen, markDone, openAdjacentClip, save, saving, seekToMs, seekToTrack, selectedTrack, setZoomAt, toggleFramePreview, togglePlay, tracks, tracksExpanded, zoom]);
+  }, [closeCandidateScreen, currentMs, cycleTrack, detail, draftConflict, finalizing, focusTrackInput, invalidDraft, jobIsActive, jobLogOpen, markDone, openAdjacentClip, safeCandidatePage, save, saving, seekToMs, seekToTrack, selectedTrack, setZoomAt, toggleFramePreview, togglePlay, tracks, tracksExpanded, zoom]);
 
   const frameUrl = detail ? `/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/frame?timestamp_ms=${Math.round(currentMs)}` : "";
   const showDecodedFrame = !!detail && (framePreview || videoFailed) && decodedFrame?.clipId === detail.clip.id;
@@ -689,7 +748,7 @@ export default function BoxReview({
         {(framePreview || videoFailed) && !showDecodedFrame && <div className="box-frame-loading" role="status">{frameLoading ? "Loading decoded source frame…" : "Decoded source frame unavailable"}</div>}
         {showBoxes && <svg className="box-overlay" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} viewBox={`0 0 ${detail.meta.width} ${detail.meta.height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Detected plate boxes">{detail.tracks.map((track) => { const detection = activeDetection(filteredDetectionsById.get(track.id) ?? []); if (!detection) return null; const active = selectedTrack === track.id; return <g key={track.id} data-track-id={track.id} onClick={() => { if (!didPan.current) focusTrackInput(track.id); }} className={active ? "box-active" : ""}><rect x={detection.x_min} y={detection.y_min} width={detection.x_max - detection.x_min} height={detection.y_max - detection.y_min} /><text x={detection.x_min} y={Math.max(16, detection.y_min - 7)}>{track.id} · {(detection.confidence * 100).toFixed(0)}%</text></g>; })}</svg>}
       </div><div className="box-shortcuts-hint"><kbd>Space</kbd> Play · <kbd>←/→</kbd> Frame · <kbd>↑/↓</kbd> Track · <kbd>Enter</kbd> Label · <kbd>X</kbd> Include · <kbd>G</kbd> Jump · <kbd>B</kbd> Boxes · <kbd>F</kbd> Frame · <kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Done · <kbd>N/P</kbd> Clip</div><div className="box-transport"><button aria-label={playing ? "Pause clip" : "Play clip"} onClick={togglePlay}>{playing ? "Ⅱ" : "▶"}</button><input aria-label="Clip timeline" type="range" min="0" max={duration || 1} step="1" value={Math.min(currentMs, duration)} onChange={(event) => seekToMs(Number(event.target.value))} /><span>{clock(currentMs)}</span><button className="preview-toggle" onClick={toggleFramePreview}>{framePreview ? "Video" : "Frame preview"}</button><button className="preview-toggle" aria-pressed={showBoxes} onClick={() => setShowBoxes((shown) => !shown)}>{showBoxes ? "Hide boxes" : "Show boxes"}</button></div></section>
-      <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions"><button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); if (returnToCandidates && candidateReturn.current?.trackId) setSelectedTrack(candidateReturn.current.trackId); setTracksExpanded(true); }}>{returnToCandidates ? "Return to candidate review" : "Review plate candidates"}</button></div></div>{!tracksExpanded && (tracks.length ? <div className="track-list">{tracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestionsById.get(track.id)} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{filteredDetectionsById.get(track.id)?.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
+      <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions"><button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); if (returnToCandidates && candidateReturn.current) { if (candidateReturn.current.trackId) setSelectedTrack(candidateReturn.current.trackId); setCandidatePage(candidateReturn.current.page); pendingRestoreReturn.current = true; } setTracksExpanded(true); }}>{returnToCandidates ? "Return to candidate review" : "Review plate candidates"}</button></div></div>{!tracksExpanded && (tracks.length ? <>{totalCandidatePages > 1 && <nav className="candidate-pagination sidebar-pagination" aria-label="Candidate pages"><button type="button" className="secondary-button" disabled={safeCandidatePage === 0} onClick={() => changeCandidatePage(safeCandidatePage - 1)}>Prev</button><span>Page {safeCandidatePage + 1} / {totalCandidatePages} ({candidatePageStart + 1}–{Math.min(tracks.length, candidatePageStart + pagedTracks.length)} of {tracks.length})</span><button type="button" className="secondary-button" disabled={safeCandidatePage >= totalCandidatePages - 1} onClick={() => changeCandidatePage(safeCandidatePage + 1)}>Next</button></nav>}<div className="track-list">{pagedTracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestionsById.get(track.id)} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{filteredDetectionsById.get(track.id)?.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div></> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
         <section className="box-panel box-settings">
           <details className="box-settings-details" open>
             <summary className="box-panel-title"><div><p className="eyebrow">REVIEW FILTERS</p><h3>Box filtering</h3></div><span className="box-small-note">Toggle</span></summary>
@@ -715,7 +774,9 @@ export default function BoxReview({
         </header>
         {reviewMessage && <p className="candidate-review-intro" role="status">{reviewMessage}</p>}
         <p className="candidate-review-intro">Review each plate image and confirm or edit the text. Changes are saved as a draft until you save the review.</p>
-        {tracks.length ? <div className="candidate-review-grid">{tracks.map((track) => {
+        {tracks.length ? <>
+          {totalCandidatePages > 1 && <nav className="candidate-pagination" aria-label="Candidate pages"><button type="button" className="secondary-button" disabled={safeCandidatePage === 0} onClick={() => changeCandidatePage(safeCandidatePage - 1)}>Previous page</button><span>Page {safeCandidatePage + 1} of {totalCandidatePages} · {candidatePageStart + 1}–{Math.min(tracks.length, candidatePageStart + pagedTracks.length)} of {tracks.length}</span><button type="button" className="secondary-button" disabled={safeCandidatePage >= totalCandidatePages - 1} onClick={() => changeCandidatePage(safeCandidatePage + 1)}>Next page</button></nav>}
+          <div className="candidate-review-grid">{pagedTracks.map((track) => {
           const suggestion = suggestionsById.get(track.id);
           const detection = track.detections[0];
           return <article className={`candidate-card ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} ref={(el) => { trackRowRefs.current[track.id] = el; }}>
@@ -728,7 +789,9 @@ export default function BoxReview({
             <label className="candidate-label">Plate text<input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; updateTrack(track.id, { plate_text: value, selected: value.trim().length > 0 }); }} onKeyDown={(event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); cycleTrack(event.key === "ArrowDown" ? 1 : -1, true); } }} /></label>
             <div className="candidate-card-actions"><button type="button" className="secondary-button" disabled={!detection} onClick={() => { closeCandidateScreen(track.id, true); setSelectedTrack(track.id); setReturnToCandidates(true); seekToTrack(track.id); }}>View in clip</button></div>
           </article>;
-        })}</div> : <div className="candidate-review-empty">No candidates yet. Run segmentation in the clip editor to find plates.</div>}
+        })}</div>
+        {totalCandidatePages > 1 && <div className="candidate-pagination"><button type="button" className="secondary-button" disabled={safeCandidatePage === 0} onClick={() => changeCandidatePage(safeCandidatePage - 1)}>Previous page</button><span>Page {safeCandidatePage + 1} of {totalCandidatePages} · {candidatePageStart + 1}–{Math.min(tracks.length, candidatePageStart + pagedTracks.length)} of {tracks.length}</span><button type="button" className="secondary-button" disabled={safeCandidatePage >= totalCandidatePages - 1} onClick={() => changeCandidatePage(safeCandidatePage + 1)}>Next page</button></div>}
+        </> : <div className="candidate-review-empty">No candidates yet. Run segmentation in the clip editor to find plates.</div>}
       </section>}
     </>}
   </main>;

@@ -182,4 +182,8 @@
 .candidate-review-toolbar button { min-height: 40px; padding: 0 16px; font-size: 14px; }
 
 .candidate-card .secondary-button { min-height: 40px; padding: 0 12px; font-size: 14px; }
+.candidate-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; max-width: 1440px; margin: 16px auto; color: #c1c8d0; font-size: 13px; }
+.candidate-pagination button { min-height: 36px; padding: 0 12px; font-size: 13px; }
+.sidebar-pagination { margin: 8px 10px 4px; font-size: 11px; }
+.sidebar-pagination button { min-height: 28px; padding: 0 8px; font-size: 11px; }
 @media (max-width: 600px) { .topbar { min-width: 0; overflow-x: auto; } }
