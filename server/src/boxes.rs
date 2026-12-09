@@ -302,6 +302,37 @@ async fn probe(path: &FsPath) -> Result<Meta, ApiError> {
     }
     Ok(meta)
 }
+async fn resolve_meta(
+    state: &AppState,
+    id: &str,
+    meta_json: Option<String>,
+) -> Result<Meta, ApiError> {
+    match meta_json {
+        Some(v) => serde_json::from_str(&v).map_err(ApiError::internal),
+        None => {
+            let m = probe(&source_path(state, id).await?).await?;
+            sqlx::query("UPDATE box_clips SET meta_json=? WHERE id=?")
+                .bind(serde_json::to_string(&m).map_err(ApiError::internal)?)
+                .bind(id)
+                .execute(&state.pool)
+                .await
+                .map_err(ApiError::internal)?;
+            Ok(m)
+        }
+    }
+}
+
+async fn clip_meta_and_duration(state: &AppState, id: &str) -> Result<(Meta, i64), ApiError> {
+    let row = sqlx::query("SELECT duration_ms,meta_json FROM box_clips WHERE id=?")
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Clip not found"))?;
+    let meta = resolve_meta(state, id, row.get::<Option<String>, _>("meta_json")).await?;
+    Ok((meta, row.get("duration_ms")))
+}
+
 pub(crate) async fn detail(state: &AppState, id: &str) -> Result<Detail, ApiError> {
     let row = sqlx::query(
         "SELECT meta_json,tracks_json,review_json,settings_json,revision FROM box_clips WHERE id=?",
@@ -311,19 +342,7 @@ pub(crate) async fn detail(state: &AppState, id: &str) -> Result<Detail, ApiErro
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Clip not found"))?;
-    let meta = match row.get::<Option<String>, _>("meta_json") {
-        Some(v) => serde_json::from_str(&v).map_err(ApiError::internal)?,
-        None => {
-            let m = probe(&source_path(state, id).await?).await?;
-            sqlx::query("UPDATE box_clips SET meta_json=? WHERE id=?")
-                .bind(serde_json::to_string(&m).map_err(ApiError::internal)?)
-                .bind(id)
-                .execute(&state.pool)
-                .await
-                .map_err(ApiError::internal)?;
-            m
-        }
-    };
+    let meta = resolve_meta(state, id, row.get::<Option<String>, _>("meta_json")).await?;
     let mut tracks: Vec<Track> =
         serde_json::from_str(&row.get::<String, _>("tracks_json")).map_err(ApiError::internal)?;
     let reviews: Vec<Choice> =
@@ -393,11 +412,11 @@ pub async fn frame(
         .acquire()
         .await
         .map_err(ApiError::internal)?;
-    let d = detail(&state, &id).await?;
+    let (_meta, duration_ms) = clip_meta_and_duration(&state, &id).await?;
     let ms = query
         .timestamp_ms
         .unwrap_or(0)
-        .min(d.clip.duration_ms.max(1) as u64 - 1);
+        .min(duration_ms.max(1) as u64 - 1);
     let path = source_path(&state, &id).await?;
     let output = Command::new("ffmpeg")
         .args([
