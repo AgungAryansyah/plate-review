@@ -134,6 +134,10 @@ pub struct DoneResult {
 #[derive(Deserialize, Default)]
 pub struct FrameQuery {
     timestamp_ms: Option<u64>,
+    x1: Option<f64>,
+    y1: Option<f64>,
+    x2: Option<f64>,
+    y2: Option<f64>,
 }
 #[derive(Deserialize)]
 struct Proposal {
@@ -400,46 +404,66 @@ pub async fn stream(
     media::serve_file(source_path(&state, &id).await?, &headers, &method).await
 }
 
+fn parse_crop(query: &FrameQuery, meta: &Meta) -> Result<Option<(u32, u32, u32, u32)>, ApiError> {
+    let coords = match (query.x1, query.y1, query.x2, query.y2) {
+        (None, None, None, None) => return Ok(None),
+        (Some(x1), Some(y1), Some(x2), Some(y2)) => (x1, y1, x2, y2),
+        _ => return Err(ApiError::bad("Incomplete crop coordinates")),
+    };
+    let (x1, y1, x2, y2) = coords;
+    if ![x1, y1, x2, y2].into_iter().all(f64::is_finite) || x2 < x1 || y2 < y1 {
+        return Err(ApiError::bad("Invalid crop coordinates"));
+    }
+    let max_x = meta.width.max(1) as i64;
+    let max_y = meta.height.max(1) as i64;
+    let left = (x1.floor() as i64).clamp(0, max_x - 1);
+    let top = (y1.floor() as i64).clamp(0, max_y - 1);
+    let right = (x2.ceil() as i64).clamp(left + 1, max_x);
+    let bottom = (y2.ceil() as i64).clamp(top + 1, max_y);
+    Ok(Some((
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    )))
+}
+
 pub async fn frame(
     State(state): State<AppState>,
     Extension(_user): Extension<UserView>,
     Path(id): Path<String>,
     Query(query): Query<FrameQuery>,
 ) -> Result<Response, ApiError> {
+    let (meta, duration_ms) = clip_meta_and_duration(&state, &id).await?;
+    let crop = parse_crop(&query, &meta)?;
+    let ms = query
+        .timestamp_ms
+        .unwrap_or(0)
+        .min(duration_ms.max(1) as u64 - 1);
+    let path = source_path(&state, &id).await?;
     static SLOTS: OnceLock<Semaphore> = OnceLock::new();
     let _slot = SLOTS
         .get_or_init(|| Semaphore::new(2))
         .acquire()
         .await
         .map_err(ApiError::internal)?;
-    let (_meta, duration_ms) = clip_meta_and_duration(&state, &id).await?;
-    let ms = query
-        .timestamp_ms
-        .unwrap_or(0)
-        .min(duration_ms.max(1) as u64 - 1);
-    let path = source_path(&state, &id).await?;
-    let output = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-threads",
-            "2",
-            "-ss",
-            &format!("{:.6}", ms as f64 / 1000.),
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "png",
-            "-threads",
-            "2",
-            "pipe:1",
-        ])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-threads",
+        "2",
+        "-ss",
+        &format!("{:.6}", ms as f64 / 1000.),
+        "-i",
+    ])
+    .arg(path)
+    .args(["-frames:v", "1"]);
+    if let Some((x, y, w, h)) = crop {
+        cmd.args(["-vf", &format!("format=rgb24,crop={w}:{h}:{x}:{y}")]);
+    }
+    let output = cmd
+        .args(["-f", "image2pipe", "-c:v", "png", "-threads", "2", "pipe:1"])
         .output()
         .await
         .map_err(ApiError::internal)?;
@@ -1246,6 +1270,138 @@ mod tests {
             .read_to_end(&mut actual)
             .unwrap();
         assert_eq!(actual, raw);
+    }
+
+    #[test]
+    fn validates_and_clamps_crop_coordinates() {
+        let meta = Meta {
+            width: 1280,
+            height: 720,
+            fps: 25.,
+            frame_count: 10,
+        };
+        assert_eq!(parse_crop(&FrameQuery::default(), &meta).unwrap(), None);
+        assert_eq!(
+            parse_crop(
+                &FrameQuery {
+                    timestamp_ms: Some(0),
+                    x1: Some(-4.2),
+                    y1: Some(199.9),
+                    x2: Some(1285.0),
+                    y2: Some(240.1),
+                },
+                &meta,
+            )
+            .unwrap(),
+            Some((0, 199, 1280, 42))
+        );
+        assert!(
+            parse_crop(
+                &FrameQuery {
+                    timestamp_ms: Some(0),
+                    x1: Some(10.0),
+                    y1: None,
+                    x2: Some(20.0),
+                    y2: Some(30.0),
+                },
+                &meta,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_crop(
+                &FrameQuery {
+                    timestamp_ms: Some(0),
+                    x1: Some(50.0),
+                    y1: Some(10.0),
+                    x2: Some(40.0),
+                    y2: Some(30.0),
+                },
+                &meta,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_endpoint_crops_when_coordinates_are_given() {
+        use http_body_util::BodyExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("source");
+        let export_dir = temp.path().join("exports");
+        let state_dir = temp.path().join("state");
+        for p in [&source_dir, &export_dir, &state_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let clip_path = export_dir.join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=25:duration=0.2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pool = crate::db::connect(&state_dir.join("test.sqlite"))
+            .await
+            .unwrap();
+        let meta = Meta {
+            width: 320,
+            height: 240,
+            fps: 25.,
+            frame_count: 5,
+        };
+        sqlx::query("INSERT INTO box_clips(id,source_video_id,export_job_id,name,relative_path,bytes,duration_ms,meta_json,created_at_ms) VALUES('clip','recording','export','clip.mp4','clip.mp4',100,200,?,0)")
+            .bind(serde_json::to_string(&meta).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = AppState {
+            pool,
+            settings: crate::config::Settings {
+                source_dir,
+                state_dir,
+                export_dir,
+                web_dir: temp.path().join("web"),
+                bind: "127.0.0.1:0".parse().unwrap(),
+                app_origin: "http://127.0.0.1".into(),
+                secure_cookie: false,
+                trust_proxy_headers: false,
+            },
+            login_limiter: crate::auth::LoginLimiter::default(),
+        };
+        let user = UserView {
+            id: "test".into(),
+            username: "test".into(),
+            role: "reviewer".into(),
+        };
+        let res = frame(
+            State(state.clone()),
+            Extension(user.clone()),
+            Path("clip".into()),
+            Query(FrameQuery {
+                timestamp_ms: Some(0),
+                x1: Some(101.2),
+                y1: Some(120.4),
+                x2: Some(173.8),
+                y2: Some(151.6),
+            }),
+        )
+        .await
+        .unwrap();
+        let png = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (73, 32));
     }
 }
 
