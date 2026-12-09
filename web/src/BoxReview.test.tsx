@@ -194,9 +194,96 @@ describe("Plate boxes", () => {
     await user.click(screen.getByRole("button", { name: "Save review" }));
     expect(await screen.findByText("Review has changed")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 789 XY");
+    screen.getByRole("region", { name: "Plate candidate review" }).scrollTop = 240;
+    fireEvent.scroll(screen.getByRole("region", { name: "Plate candidate review" }));
     await user.click(screen.getByRole("button", { name: "View in clip" }));
     expect(screen.getByRole("slider", { name: "Clip timeline" })).toHaveValue("400");
     expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 789 XY");
+    await user.click(screen.getByRole("button", { name: "Return to candidate review" }));
+    expect(screen.getByRole("region", { name: "Plate candidate review" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Plate candidate review" }).scrollTop).toBe(240);
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 789 XY");
+    expect(screen.getByRole("checkbox", { name: "Include box box-01" })).toBeChecked();
+  });
+
+  it("keeps edits made in the clip editor while a candidate review save is pending", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    let finishSave!: (result: Response) => void;
+    const pendingSave = new Promise<Response>((resolve) => { finishSave = resolve; });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([clip]);
+      if (path.endsWith("/review") && init?.method === "PUT") return pendingSave;
+      return response(detail);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 123");
+    await user.click(screen.getByRole("button", { name: "Save review" }));
+    await user.click(screen.getByRole("button", { name: "View in clip" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), " CD");
+    await act(async () => finishSave(response({ ...detail, revision: 8, tracks: [{ ...detail.tracks[0], selected: true, plate_text: "B 123" }] })));
+    await user.click(screen.getByRole("button", { name: "Return to candidate review" }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
+    await waitFor(() => expect(JSON.parse(localStorage.getItem("plate-box-draft:clip-1")!)).toEqual(expect.objectContaining({
+      revision: 8,
+      tracks: expect.arrayContaining([expect.objectContaining({ id: "box-01", selected: true, plate_text: "B 123 CD" })]),
+    })));
+    await user.click(screen.getByRole("button", { name: "Save review" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/boxes/clips/clip-1/review", expect.objectContaining({
+      method: "PUT", body: expect.stringContaining('"expected_revision":8'),
+    })));
+  });
+
+  it("restores the selected candidate and scroll position across repeated trips to the clip editor", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const twoTrackDetail = {
+      ...detail,
+      tracks: [
+        detail.tracks[0],
+        { ...detail.tracks[0], id: "box-02", detections: detail.tracks[0].detections.map((item) => ({ ...item, frame: item.frame + 10, timestamp_ms: item.timestamp_ms + 400 })) },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(twoTrackDetail)));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-02" }), "D 222 EE");
+    const reviewScreen = screen.getByRole("region", { name: "Plate candidate review" });
+    reviewScreen.scrollTop = 180;
+    fireEvent.scroll(reviewScreen);
+
+    const card2 = screen.getByRole("textbox", { name: "Plate text for box box-02" }).closest("article")!;
+    await user.click(within(card2).getByRole("button", { name: "View in clip" }));
+    await user.click(screen.getAllByRole("button", { name: "Jump" })[0]);
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" }).closest(".track-row")).toHaveClass("focused");
+
+    await user.click(screen.getByRole("button", { name: "Return to candidate review" }));
+    expect(screen.getByRole("region", { name: "Plate candidate review" }).scrollTop).toBe(180);
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-02" }).closest("article")).toHaveClass("focused");
+
+    screen.getByRole("region", { name: "Plate candidate review" }).scrollTop = 320;
+    const card1 = screen.getByRole("textbox", { name: "Plate text for box box-01" }).closest("article")!;
+    await user.click(within(card1).getByRole("button", { name: "View in clip" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 111 AA");
+
+    await user.click(screen.getByRole("button", { name: "Return to candidate review" }));
+    expect(screen.getByRole("region", { name: "Plate candidate review" }).scrollTop).toBe(320);
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" }).closest("article")).toHaveClass("focused");
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 111 AA");
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-02" })).toHaveValue("D 222 EE");
   });
 
   it("clears a prior storage warning after Done completes and clears the draft", async () => {
