@@ -169,7 +169,7 @@
 @media (max-width: 600px) { .candidate-review-screen { padding: 16px 12px; } .candidate-review-grid { grid-template-columns: minmax(0, 1fr); } .candidate-card { padding: 12px; } }
 .candidate-card .plate-entry { height: 40px; margin-bottom: 12px; font-size: 16px; }
 .candidate-card .ocr-suggestion { color: #e3e8ed; font-size: 14px; }
-.candidate-card .ocr-crops svg { width: 100%; height: auto; max-height: 220px; border: 1px solid #343a43; border-radius: 6px; }
+.candidate-card .ocr-crops svg, .candidate-card .ocr-crops img { width: 100%; height: auto; max-height: 220px; object-fit: contain; border: 1px solid #343a43; border-radius: 6px; }
 .candidate-card .ocr-suggestion button { min-height: 36px; margin-top: 4px; }
 
 .box-editor:not([hidden]) { display: flex; flex: 1; min-height: 0; flex-direction: column; }
@@ -177,7 +177,7 @@
 .candidate-card-top label { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 .candidate-card-top span { color: #b1b8c2; font-size: 13px; }
 .candidate-label { display: grid; gap: 6px; margin-top: 16px; color: #d3d9df; font-size: 14px; }
-.candidate-card-evidence > svg { width: min(100%, 420px); height: auto; max-height: 220px; border: 1px solid #343a43; border-radius: 6px; background: #08090b; }
+.candidate-card-evidence > svg, .candidate-card-evidence > img { width: min(100%, 420px); height: auto; max-height: 220px; object-fit: contain; border: 1px solid #343a43; border-radius: 6px; background: #08090b; }
 .candidate-card.focused { border-color: #75d9c4; }
 .candidate-review-toolbar button { min-height: 40px; padding: 0 16px; font-size: 14px; }
 

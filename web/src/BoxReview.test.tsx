@@ -164,7 +164,9 @@ describe("Plate boxes", () => {
     const secondCandidate = screen.getByRole("textbox", { name: "Plate text for box box-02" }).closest("article")!;
     expect(within(secondCandidate).getByText("OCR suggestion unavailable")).toBeInTheDocument();
     expect(within(secondCandidate).getByRole("button", { name: "Accept suggestion" })).toBeDisabled();
-    expect(within(secondCandidate).getByRole("img", { name: "Candidate box-02 at frame 0" })).toBeInTheDocument();
+    const fallbackImage = within(secondCandidate).getByRole("img", { name: "Candidate box-02 at frame 0" });
+    expect(fallbackImage).toHaveAttribute("src", "/api/boxes/clips/clip-candidate-review/frame?timestamp_ms=0&x1=100&y1=200&x2=220&y2=240");
+    expect(fallbackImage).toHaveAttribute("loading", "lazy");
     await user.click(within(firstCandidate).getByRole("button", { name: "Accept suggestion" }));
     expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
     expect(screen.getByRole("checkbox", { name: "Include box box-01" })).toBeChecked();
@@ -182,6 +184,32 @@ describe("Plate boxes", () => {
         { id: "box-02", selected: true, plate_text: "D 456 EF" },
       ], settings: detail.settings }) }),
     ));
+  });
+
+  it("stops polling OCR status once the job is complete", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path === "/api/boxes/clips") return response([clip]);
+        if (path === "/api/boxes/ocr/models") return response({ models: [{ id: "model-1", label: "Model 1" }], default_model: "model-1" });
+        if (path.includes("/ocr?")) return response({ job: { id: "ocr-1", status: "complete", phase: "Complete", progress: 1, completed: 1, total: 1, elapsed_seconds: 1, eta_seconds: 0, error: null }, stale: false, suggestions: [] });
+        return response(detail);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      render(<BoxReview onBack={() => undefined} />);
+
+      await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+      await screen.findByText("1 / 1 completed");
+      const ocrCallsBefore = fetchMock.mock.calls.filter(([path]) => String(path).includes("/ocr?")).length;
+      expect(ocrCallsBefore).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+      const ocrCallsAfter = fetchMock.mock.calls.filter(([path]) => String(path).includes("/ocr?")).length;
+      expect(ocrCallsAfter).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retains candidate text after a failed save and opens its frame in the clip editor", async () => {

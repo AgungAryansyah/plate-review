@@ -22,7 +22,7 @@
 .ocr-suggestion { grid-column: 1 / -1; display: grid; gap: .4rem; font-size: .78rem; }
 .ocr-suggestion button, .ocr-status button { margin-right: .4rem; }
 .ocr-crops { display: flex; flex-wrap: wrap; gap: .35rem; }
-.ocr-crops svg { width: 110px; height: 48px; background: #111; }
+.ocr-crops svg, .ocr-crops img { width: 110px; height: 48px; object-fit: contain; background: #111; }
 .ocr-view-nav { display: flex; gap: .5rem; margin-bottom: 1.5rem; border-bottom: 1px solid #343b47; }
 .ocr-view-nav button { padding: .75rem 1rem; color: #a8b0be; background: transparent; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
 .ocr-view-nav button[aria-pressed="true"] { color: #f0f4fa; border-bottom-color: #58a6ff; }

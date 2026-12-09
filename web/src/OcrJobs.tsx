@@ -42,7 +42,13 @@ export function useOcr(id: string | null, model: string) {
       if (currentRequest.current.id === id && currentRequest.current.model === model) { setResult(next); setError(""); }
     } catch (reason) { if (currentRequest.current.id === id && currentRequest.current.model === model) setError(reason instanceof Error ? reason.message : "Could not load OCR status"); }
   }, [id, model]);
-  useEffect(() => { setResult(null); setError(""); if (!id || !model) return; void refresh(); const timer = window.setInterval(() => void refresh(), 3000); return () => clearInterval(timer); }, [id, model, refresh]);
+  useEffect(() => { setResult(null); setError(""); if (!id || !model) return; void refresh(); }, [id, model, refresh]);
+  const jobStatus = result?.job?.status;
+  useEffect(() => {
+    if (!id || !model || (jobStatus !== "queued" && jobStatus !== "running")) return;
+    const timer = window.setInterval(() => void refresh(), 3000);
+    return () => clearInterval(timer);
+  }, [id, model, jobStatus, refresh]);
   const queue = async () => {
     if (!id || !model) return;
     try {
@@ -123,13 +129,20 @@ export function OcrQueue({ clips, models, onOpenClip }: { clips: BoxClip[]; mode
     {eligible.length === 0 ? <p>No segmented clips available.</p> : <div className="ocr-job-list">{eligible.filter((clip) => { const state = jobState(results[clip.id]); return filter === "all" || state === filter || (filter === "attention" && ["failed", "stale", "unavailable"].includes(state)); }).map((clip) => <article className="ocr-job-card" key={clip.id}><label className="ocr-job-name"><input type="checkbox" aria-label={`Select ${clip.name} for OCR`} checked={selected.has(clip.id)} disabled={busy || ["queued", "running"].includes(results[clip.id]?.job?.status ?? "")} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(clip.id); else next.delete(clip.id); return next; })} /><strong>{clip.name}</strong></label><JobStatus result={results[clip.id]} /><button className="secondary-button ocr-review-button" type="button" onClick={() => onOpenClip(clip)}>Review clip</button></article>)}</div>}</section>;
 }
 
-export function PlateCrop({ clipId, width, height, timestampMs, box, label }: { clipId: string; width: number; height: number; timestampMs: number; box: [number, number, number, number]; label: string }) {
+export function PlateCrop({ clipId, timestampMs, box, label }: { clipId: string; width?: number; height?: number; timestampMs: number; box: [number, number, number, number]; label: string }) {
   const [failed, setFailed] = useState(false);
   const [x1, y1, x2, y2] = box;
   const cropWidth = Math.max(1, x2 - x1);
   const cropHeight = Math.max(1, y2 - y1);
   if (failed) return <p role="status">Plate image unavailable.</p>;
-  return <svg viewBox={`${x1} ${y1} ${cropWidth} ${cropHeight}`} style={{ aspectRatio: `${cropWidth} / ${cropHeight}` }} role="img" aria-label={label}><image href={`/api/boxes/clips/${encodeURIComponent(clipId)}/frame?timestamp_ms=${Math.round(timestampMs)}`} width={width} height={height} preserveAspectRatio="none" onError={() => setFailed(true)} /></svg>;
+  const params = new URLSearchParams({
+    timestamp_ms: String(Math.round(timestampMs)),
+    x1: String(Math.floor(x1)),
+    y1: String(Math.floor(y1)),
+    x2: String(Math.ceil(x2)),
+    y2: String(Math.ceil(y2)),
+  });
+  return <img src={`/api/boxes/clips/${encodeURIComponent(clipId)}/frame?${params.toString()}`} alt={label} loading="lazy" decoding="async" style={{ aspectRatio: `${cropWidth} / ${cropHeight}` }} onError={() => setFailed(true)} />;
 }
 
 export function OcrTrack({ clipId, width, height, suggestion, stale, disabled = false, showMissing = false, onAccept, onUnreadable }: { clipId: string; width: number; height: number; suggestion?: OcrSuggestion; stale: boolean; disabled?: boolean; showMissing?: boolean; onAccept: (text: string) => void; onUnreadable: () => void }) {
