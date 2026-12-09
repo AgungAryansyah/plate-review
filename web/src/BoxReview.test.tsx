@@ -324,6 +324,26 @@ describe("Plate boxes", () => {
     expect(screen.getByRole("textbox", { name: "Plate text for box box-02" })).toHaveValue("D 222 EE");
   });
 
+  it("does not re-filter detections when typing plate text", async () => {
+    const detections = [...detail.tracks[0].detections];
+    const filterSpy = vi.spyOn(detections, "filter");
+    const clipDetail = { ...detail, tracks: [{ ...detail.tracks[0], detections }] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(clipDetail)));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 1234 CD");
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(localStorage.getItem("plate-box-draft:clip-1")!);
+    expect(saved.tracks).toEqual([{ id: "box-01", selected: true, plate_text: "B 1234 CD" }]);
+
+    fireEvent.change(screen.getByRole("slider", { name: "Minimum confidence" }), { target: { value: "0.6" } });
+    expect(filterSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("clears a prior storage warning after Done completes and clears the draft", async () => {
     vi.stubGlobal("localStorage", {
       getItem: () => null,
