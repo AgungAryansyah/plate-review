@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import BoxReview from "./BoxReview";
@@ -9,6 +9,124 @@ function response(body: unknown) { return { ok: true, status: 200, json: async (
 
 describe("Plate boxes", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it("restores a matching browser draft after remount", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(detail)));
+    const user = userEvent.setup();
+    const view = render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 123 CD");
+    fireEvent.change(screen.getByRole("slider", { name: "Minimum confidence" }), { target: { value: "0.6" } });
+    view.unmount();
+
+    render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
+    expect(screen.getByRole("checkbox", { name: "Include box box-01" })).toBeChecked();
+    expect(screen.getByRole("slider", { name: "Minimum confidence" })).toHaveValue("0.6");
+  });
+
+  it("protects a draft from a different revision until the user restores it", async () => {
+    const key = "plate-box-draft:clip-1";
+    const original = JSON.stringify({ revision: 6, tracks: [{ id: "box-01", selected: true, plate_text: "D 456 EF" }], settings: detail.settings });
+    const storage = new Map([[key, original]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (name: string) => storage.get(name) ?? null,
+      setItem: (name: string, value: string) => storage.set(name, value),
+      removeItem: (name: string) => storage.delete(name),
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(detail)));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("editing is paused");
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save review" })).toBeDisabled();
+    expect(storage.get(key)).toBe(original);
+    await user.click(screen.getByRole("button", { name: "Restore browser draft" }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toBeEnabled();
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("D 456 EF");
+    expect(JSON.parse(storage.get(key)!)).toEqual(expect.objectContaining({ revision: 7, tracks: [{ id: "box-01", selected: true, plate_text: "D 456 EF" }] }));
+  });
+
+  it("warns when an edit cannot be saved in browser storage", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => null,
+      setItem: () => { throw new Error("Storage full"); },
+      removeItem: () => undefined,
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(detail)));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 123");
+    expect(screen.getByRole("alert")).toHaveTextContent("Browser draft could not be saved");
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123");
+  });
+
+  it("retains an in-memory edit after leaving and reopening during a save when browser storage fails", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => null,
+      setItem: () => { throw new Error("Storage full"); },
+      removeItem: () => undefined,
+    });
+    let finishSave!: (result: Response) => void;
+    const pendingSave = new Promise<Response>((resolve) => { finishSave = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([clip]);
+      if (path.endsWith("/review") && init?.method === "PUT") return pendingSave;
+      return response(detail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 123");
+    await user.click(screen.getByRole("button", { name: "Save review" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), " CD");
+    await user.click(screen.getByTitle("Back to clips (Esc)"));
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
+    await act(async () => finishSave(response({ ...detail, revision: 8, tracks: [{ ...detail.tracks[0], selected: true, plate_text: "B 123" }] })));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 123 CD");
+    expect(screen.getByRole("alert")).toHaveTextContent("Browser draft could not be saved");
+  });
+
+  it("rebases a stored draft when reopening a closed review", async () => {
+    const key = "plate-box-draft:clip-1";
+    const storage = new Map([[key, JSON.stringify({ revision: 7, tracks: [{ id: "box-01", selected: true, plate_text: "D 456 EF" }], settings: detail.settings })]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (name: string) => storage.get(name) ?? null,
+      setItem: (name: string, value: string) => storage.set(name, value),
+      removeItem: (name: string) => storage.delete(name),
+    });
+    const closed = { ...detail, clip: { ...clip, review_state: "closed_without_export" as const } };
+    const reopened = { ...detail, revision: 8, clip: { ...clip, review_state: "need_label" as const } };
+    let current: typeof closed | typeof reopened = closed;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([current.clip]);
+      if (path.endsWith("/reopen") && init?.method === "POST") { current = reopened; return response(reopened); }
+      return response(current);
+    }));
+    const user = userEvent.setup();
+    const view = render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Reopen review" }));
+    await waitFor(() => expect(JSON.parse(storage.get(key)!)).toEqual(expect.objectContaining({ revision: 8, tracks: [{ id: "box-01", selected: true, plate_text: "D 456 EF" }] })));
+    view.unmount();
+    render(<BoxReview onBack={() => undefined} />);
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("D 456 EF");
+    expect(screen.queryByText(/different review revision/)).not.toBeInTheDocument();
+  });
 
   it("preserves candidate edits across screens and saves accepted OCR with the current revision", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
@@ -79,6 +197,40 @@ describe("Plate boxes", () => {
     await user.click(screen.getByRole("button", { name: "View in clip" }));
     expect(screen.getByRole("slider", { name: "Clip timeline" })).toHaveValue("400");
     expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 789 XY");
+  });
+
+  it("clears a prior storage warning after Done completes and clears the draft", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => null,
+      setItem: () => { throw new Error("Storage full"); },
+      removeItem: () => undefined,
+    });
+    const doneDetail = {
+      ...detail,
+      revision: 8,
+      clip: { ...clip, review_state: "complete" as const },
+      tracks: [{ ...detail.tracks[0], selected: true, plate_text: "B 123" }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([clip]);
+      if (path.endsWith("/done") && init?.method === "POST") return response({ clip: doneDetail, saved_to: "dataset-exports/drive-a-clip" });
+      return response(detail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 123");
+    expect(screen.getByRole("alert")).toHaveTextContent("Browser draft could not be saved");
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(await screen.findByText(/Saved on this PC/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.click(screen.getByTitle("Back to clips (Esc)"));
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("starts with clip selection and does not load video or segment until requested", async () => {

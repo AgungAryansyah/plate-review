@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { api, json } from "./api";
+import { clearBoxDraft, readBoxDraft, writeBoxDraft } from "./box-draft";
+import type { BoxDraft } from "./box-draft";
 import type { BoxClip, BoxClipDetail, BoxDoneResult, BoxSettings, BoxTrack, Detection } from "./box-contracts";
 import "./BoxReview.css";
 import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, useOcr, useOcrModels } from "./OcrJobs";
@@ -39,21 +41,6 @@ function filteredDetections(track: BoxTrack, settings: BoxSettings, width: numbe
   return filtered.length >= settings.minimum_frames ? filtered : [];
 }
 
-type BoxDraft = { revision: number; tracks: BoxTrack[]; settings: BoxSettings };
-
-function draftKey(id: string) { return `plate-box-draft:${id}`; }
-function readBoxDraft(id: string): BoxDraft | null {
-  try { return JSON.parse(localStorage.getItem(draftKey(id)) || "null") as BoxDraft | null; }
-  catch { return null; }
-}
-function writeBoxDraft(id: string, draft: BoxDraft) {
-  try { localStorage.setItem(draftKey(id), JSON.stringify(draft)); } catch { return; }
-}
-
-function clearBoxDraft(id: string) {
-  try { localStorage.removeItem(draftKey(id)); } catch { return; }
-}
-
 function editableTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 }
@@ -82,7 +69,15 @@ export default function BoxReview({
   const [currentMs, setCurrentMs] = useState(0);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
   const [reviewMessage, setReviewMessage] = useState("");
+  const [draftWarning, setDraftWarning] = useState("");
+  const [draftConflict, setDraftConflict] = useState<BoxDraft | null>(null);
+  const [invalidDraft, setInvalidDraft] = useState(false);
+  const draftVersions = useRef<Record<string, number>>({});
+  const liveDrafts = useRef<Record<string, BoxDraft>>({});
+  const draftStorageFailed = useRef<Record<string, boolean>>({});
+  const activeClip = useRef<string | null>(null);
   const [doneMessage, setDoneMessage] = useState("");
   const [error, setError] = useState("");
   const [videoFailed, setVideoFailed] = useState(false);
@@ -199,11 +194,19 @@ export default function BoxReview({
       const loaded = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(id)}`);
       if (seq !== requestSeq.current) return;
       setDetail(loaded);
-      const draft = readBoxDraft(id);
-      const restored = draft?.revision === loaded.revision ? draft : null;
-      setTracks((restored?.tracks ?? loaded.tracks).map((track) => ({ ...track, detections: [...track.detections] })));
-      setSettings(restored?.settings ?? loaded.settings);
-      if (draft && !restored) setError("A local draft exists for an older revision. Reload the original review before making changes.");
+      activeClip.current = id;
+      const result = readBoxDraft(id);
+      const draft = draftStorageFailed.current[id] && liveDrafts.current[id] ? liveDrafts.current[id] : result.status === "ok" ? result.draft : null;
+      const sameTracks = draft && draft.tracks.length === loaded.tracks.length && loaded.tracks.every((track) => draft.tracks.some((choice) => choice.id === track.id));
+      const restored = draft && draft.revision === loaded.revision && sameTracks ? draft : null;
+      const choices = new Map(restored?.tracks.map((track) => [track.id, track]) ?? []);
+      const nextTracks = loaded.tracks.map((track) => ({ ...track, ...choices.get(track.id), detections: [...track.detections] }));
+      const nextSettings = restored?.settings ?? loaded.settings;
+      setTracks(nextTracks); setSettings(nextSettings);
+      liveDrafts.current[id] = { revision: loaded.revision, tracks: nextTracks, settings: nextSettings };
+      setDraftConflict(draft && !restored ? draft : null);
+      setInvalidDraft(result.status === "invalid");
+      setDraftWarning(draftStorageFailed.current[id] ? "Browser draft could not be saved. Save your review to the server before leaving." : result.status === "unavailable" ? "Browser draft storage is unavailable. Save your review to the server before leaving." : result.status === "invalid" ? "The local draft could not be read. It has been kept in this browser; editing is paused to protect it." : "");
       setSelectedTrack((current) => current && loaded.tracks.some((track) => track.id === current) ? current : loaded.tracks[0]?.id ?? null);
       setVideoFailed(false);
     } catch (reason) { if (!quiet) setError(reason instanceof Error ? reason.message : "Could not open this clip"); }
@@ -230,19 +233,29 @@ export default function BoxReview({
 
   const visibleTracks = useMemo(() => detail ? tracks.map((track) => ({ ...track, detections: filteredDetections(track, settings, detail.meta.width, detail.meta.height) })) : [], [tracks, settings, detail?.meta.width, detail?.meta.height]);
   const jobIsActive = detail?.clip.status === "queued" || detail?.clip.status === "running";
-  const updateTrack = (id: string, change: Partial<BoxTrack>) => {
-    setReviewMessage("");
-    setTracks((current) => {
-      const next = current.map((track) => track.id === id ? { ...track, ...change } : track);
-      if (detail) writeBoxDraft(detail.clip.id, { revision: detail.revision, tracks: next, settings });
-      return next;
-    });
+  const persistDraft = (id: string, draft: BoxDraft) => {
+    liveDrafts.current[id] = draft;
+    draftVersions.current[id] = (draftVersions.current[id] ?? 0) + 1;
+    draftStorageFailed.current[id] = !writeBoxDraft(id, draft);
+    if (draftStorageFailed.current[id]) setDraftWarning("Browser draft could not be saved. Save your review to the server before leaving.");
+    else setDraftWarning("");
   };
-  const updateSetting = (key: keyof BoxSettings, value: number) => setSettings((current) => {
-    const next = { ...current, [key]: value };
-    if (detail) writeBoxDraft(detail.clip.id, { revision: detail.revision, tracks, settings: next });
-    return next;
-  });
+  const updateTrack = (id: string, change: Partial<BoxTrack>) => {
+    if (!detail || draftConflict || invalidDraft || finalizing) return;
+    setReviewMessage("");
+    const current = liveDrafts.current[detail.clip.id];
+    const next = tracks.map((track) => ({ ...track, ...current?.tracks.find((choice) => choice.id === track.id), ...(track.id === id ? change : {}) }));
+    const choices = (current?.tracks ?? tracks).map((track) => track.id === id ? { ...track, ...change } : track);
+    persistDraft(detail.clip.id, { revision: current?.revision ?? detail.revision, tracks: choices, settings: current?.settings ?? settings });
+    setTracks(next);
+  };
+  const updateSetting = (key: keyof BoxSettings, value: number) => {
+    if (!detail || draftConflict || invalidDraft || finalizing) return;
+    const current = liveDrafts.current[detail.clip.id];
+    const next = { ...(current?.settings ?? settings), [key]: value };
+    persistDraft(detail.clip.id, { revision: current?.revision ?? detail.revision, tracks: current?.tracks ?? tracks, settings: next });
+    setSettings(next);
+  };
 
   useEffect(() => {
     if ((!framePreview && !videoFailed) || !playing || !detail) { framePreviewTime.current = null; return; }
@@ -294,7 +307,16 @@ export default function BoxReview({
       setDetail(null);
     }
   }, [libraryResetSeq]);
-  useEffect(() => { if (!detail) { setTracksExpanded(false); setReviewMessage(""); } }, [detail]);
+  useEffect(() => {
+    if (!detail) {
+      activeClip.current = null;
+      setTracksExpanded(false);
+      setReviewMessage("");
+      setDraftConflict(null);
+      setInvalidDraft(false);
+      setDraftWarning("");
+    }
+  }, [detail]);
   useEffect(() => {
     onDetailChange?.(!!detail, detail?.clip.name ?? null);
   }, [detail, onDetailChange]);
@@ -331,19 +353,43 @@ export default function BoxReview({
   }, [seekToTrack, selectedTrack, tracks]);
 
   const save = useCallback(async () => {
-    if (!detail) return false;
-    setSaving(true); setError("");
+    if (!detail || draftConflict || invalidDraft || saving || finalizing) return false;
+    const clipId = detail.clip.id;
+    const saveVersion = draftVersions.current[clipId] ?? 0;
+    setSaving(true); setError(""); setReviewMessage("");
     try {
-      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/review`, json("PUT", {
+      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(clipId)}/review`, json("PUT", {
         expected_revision: detail.revision,
         tracks: tracks.map(({ id, selected, plate_text }) => ({ id, selected, plate_text })),
         settings,
       }));
-      clearBoxDraft(detail.clip.id);
-      setDetail(saved); setTracks(saved.tracks); setSettings(saved.settings); setDoneMessage(""); setReviewMessage("Review saved."); await refreshClips(); return true;
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Review could not be saved"); return false; }
+      const hasNewerEdits = (draftVersions.current[clipId] ?? 0) !== saveVersion;
+      const latest = liveDrafts.current[clipId];
+      if (hasNewerEdits && latest) {
+        const updated = { ...latest, revision: saved.revision };
+        liveDrafts.current[clipId] = updated;
+        draftStorageFailed.current[clipId] = !writeBoxDraft(clipId, updated);
+        if (draftStorageFailed.current[clipId] && activeClip.current === clipId) {
+          setDraftWarning("Browser draft could not be saved. Save your review to the server before leaving.");
+        }
+      } else {
+        const cleared = clearBoxDraft(clipId);
+        if (cleared) draftStorageFailed.current[clipId] = false;
+        if (activeClip.current === clipId) setDraftWarning(cleared ? "" : "The saved browser draft could not be cleared.");
+        liveDrafts.current[clipId] = { revision: saved.revision, tracks: saved.tracks, settings: saved.settings };
+      }
+      if (activeClip.current === clipId) {
+        setDetail(saved);
+        if (!hasNewerEdits) { setTracks(saved.tracks); setSettings(saved.settings); }
+        setDoneMessage(""); setReviewMessage(hasNewerEdits ? "Earlier changes saved. Newer edits remain in this browser." : "Review saved.");
+      }
+      await refreshClips(); return !hasNewerEdits;
+    } catch (reason) {
+      if (activeClip.current === clipId) setError(reason instanceof Error ? reason.message : "Review could not be saved");
+      return false;
+    }
     finally { setSaving(false); }
-  }, [detail, refreshClips, settings, tracks]);
+  }, [detail, draftConflict, finalizing, invalidDraft, refreshClips, saving, settings, tracks]);
 
   const segment = async () => {
     if (!detail) return;
@@ -354,47 +400,82 @@ export default function BoxReview({
   };
 
   const markDone = useCallback(async () => {
-    if (!detail || detail.clip.review_state === "closed_without_export") return;
-    setSaving(true); setError(""); setDoneMessage("");
+    if (!detail || draftConflict || invalidDraft || saving || finalizing || detail.clip.review_state === "closed_without_export") return;
+    const clipId = detail.clip.id;
+    setSaving(true); setFinalizing(true); setError(""); setDoneMessage("");
     try {
-      const result = await api<BoxDoneResult>(`/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/done`, json("POST", {
+      const result = await api<BoxDoneResult>(`/api/boxes/clips/${encodeURIComponent(clipId)}/done`, json("POST", {
         expected_revision: detail.revision,
         tracks: tracks.map(({ id, selected, plate_text }) => ({ id, selected, plate_text })),
         settings,
       }));
-      clearBoxDraft(detail.clip.id);
-      setDetail(result.clip); setTracks(result.clip.tracks); setSettings(result.clip.settings);
-      setDoneMessage(`Saved on this PC. Repeating Done replaces the prior files at ${result.saved_to}.`);
+      const cleared = clearBoxDraft(clipId);
+      if (cleared) draftStorageFailed.current[clipId] = false;
+      liveDrafts.current[clipId] = { revision: result.clip.revision, tracks: result.clip.tracks, settings: result.clip.settings };
+      if (activeClip.current === clipId) {
+        setDraftWarning(cleared ? "" : "The saved browser draft could not be cleared.");
+        setDetail(result.clip); setTracks(result.clip.tracks); setSettings(result.clip.settings);
+        setDoneMessage(`Saved on this PC. Repeating Done replaces the prior files at ${result.saved_to}.`);
+      }
       await refreshClips();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not finish this clip"); await loadDetail(detail.clip.id, true); await refreshClips(); }
-    finally { setSaving(false); }
-  }, [detail, loadDetail, refreshClips, settings, tracks]);
+    } catch (reason) {
+      if (activeClip.current === clipId) { setError(reason instanceof Error ? reason.message : "Could not finish this clip"); await loadDetail(clipId, true); }
+      await refreshClips();
+    }
+    finally { setSaving(false); setFinalizing(false); }
+  }, [detail, draftConflict, finalizing, invalidDraft, loadDetail, refreshClips, saving, settings, tracks]);
 
   const closeReview = async () => {
-    if (!detail) return;
-    setSaving(true); setError(""); setDoneMessage("");
+    if (!detail || draftConflict || invalidDraft || saving || finalizing) return;
+    const clipId = detail.clip.id;
+    setSaving(true); setFinalizing(true); setError(""); setDoneMessage("");
     try {
-      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/close`, json("POST", {
+      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(clipId)}/close`, json("POST", {
         expected_revision: detail.revision,
         tracks: tracks.map(({ id, selected, plate_text }) => ({ id, selected, plate_text })), settings,
       }));
-      clearBoxDraft(detail.clip.id);
-      setDetail(saved); setTracks(saved.tracks); setSettings(saved.settings);
-      setDoneMessage("Review closed without export."); await refreshClips();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not close review"); }
-    finally { setSaving(false); }
+      const cleared = clearBoxDraft(clipId);
+      if (cleared) draftStorageFailed.current[clipId] = false;
+      liveDrafts.current[clipId] = { revision: saved.revision, tracks: saved.tracks, settings: saved.settings };
+      if (activeClip.current === clipId) {
+        setDraftWarning(cleared ? "" : "The saved browser draft could not be cleared.");
+        setDetail(saved); setTracks(saved.tracks); setSettings(saved.settings);
+        setDoneMessage("Review closed without export.");
+      }
+      await refreshClips();
+    } catch (reason) {
+      if (activeClip.current === clipId) setError(reason instanceof Error ? reason.message : "Could not close review");
+    }
+    finally { setSaving(false); setFinalizing(false); }
   };
   const reopenReview = async () => {
-    if (!detail) return;
+    if (!detail || draftConflict || invalidDraft || saving || finalizing) return;
+    const clipId = detail.clip.id;
     setSaving(true); setError("");
     try {
-      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/reopen`, json("POST", { expected_revision: detail.revision }));
-      setDetail(saved); setDoneMessage(""); await refreshClips();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not reopen review"); }
+      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(clipId)}/reopen`, json("POST", { expected_revision: detail.revision }));
+      const current = liveDrafts.current[clipId];
+      if (current) {
+        const updated = { ...current, revision: saved.revision };
+        liveDrafts.current[clipId] = updated;
+        const existing = readBoxDraft(clipId);
+        if (existing.status === "ok" || draftStorageFailed.current[clipId]) {
+          draftStorageFailed.current[clipId] = !writeBoxDraft(clipId, updated);
+          if (draftStorageFailed.current[clipId] && activeClip.current === clipId) {
+            setDraftWarning("Browser draft could not be saved. Save your review to the server before leaving.");
+          }
+        }
+      }
+      if (activeClip.current === clipId) { setDetail(saved); setDoneMessage(""); }
+      await refreshClips();
+    } catch (reason) {
+      if (activeClip.current === clipId) setError(reason instanceof Error ? reason.message : "Could not reopen review");
+    }
     finally { setSaving(false); }
   };
 
   const selectClip = useCallback((clip: BoxClip) => {
+    activeClip.current = null; setDraftConflict(null); setInvalidDraft(false); setDraftWarning("");
     setDetail(null); setTracksExpanded(false); setJobLogOpen(false); setCurrentMs(0); setPlaying(false); setVideoFailed(false);
     setFramePreview(false); setDecodedFrame(null); setShowBoxes(true); setZoom(1); setPan({ x: 0, y: 0 });
     void loadDetail(clip.id);
@@ -465,7 +546,7 @@ export default function BoxReview({
       }
       if (key === "g") { if (selectedTrack) { event.preventDefault(); seekToTrack(selectedTrack); } return; }
       if (key === "x") {
-        if (selectedTrack && !jobIsActive) {
+        if (selectedTrack && !jobIsActive && !draftConflict && !invalidDraft && !finalizing) {
           event.preventDefault();
           const target = tracks.find((t) => t.id === selectedTrack);
           if (target) updateTrack(target.id, { selected: !target.selected });
@@ -475,7 +556,7 @@ export default function BoxReview({
       if (event.key === "Enter" || key === "e") {
         const target = event.target as HTMLElement | null;
         if (event.key === "Enter" && (target instanceof HTMLButtonElement || target instanceof HTMLAnchorElement || target?.tagName === "SUMMARY")) return;
-        if (selectedTrack && !jobIsActive) { event.preventDefault(); focusTrackInput(selectedTrack); }
+        if (selectedTrack && !jobIsActive && !draftConflict && !invalidDraft && !finalizing) { event.preventDefault(); focusTrackInput(selectedTrack); }
         return;
       }
       if (key === "b") { event.preventDefault(); setShowBoxes((shown) => !shown); return; }
@@ -499,7 +580,7 @@ export default function BoxReview({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [currentMs, cycleTrack, detail, focusTrackInput, jobIsActive, jobLogOpen, markDone, openAdjacentClip, save, saving, seekToMs, seekToTrack, selectedTrack, setZoomAt, toggleFramePreview, togglePlay, tracks, tracksExpanded, zoom]);
+  }, [currentMs, cycleTrack, detail, draftConflict, finalizing, focusTrackInput, invalidDraft, jobIsActive, jobLogOpen, markDone, openAdjacentClip, save, saving, seekToMs, seekToTrack, selectedTrack, setZoomAt, toggleFramePreview, togglePlay, tracks, tracksExpanded, zoom]);
 
   const frameUrl = detail ? `/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/frame?timestamp_ms=${Math.round(currentMs)}` : "";
   const showDecodedFrame = !!detail && (framePreview || videoFailed) && decodedFrame?.clipId === detail.clip.id;
@@ -527,6 +608,27 @@ export default function BoxReview({
   return <main className={`box-review ${detail ? "has-detail" : ""}`}>
     {!detail && <header className="box-header"><div className="box-brand"><span className="box-mark">BX</span><div><p className="eyebrow">PLATE REVIEW / DATASET</p><h1>Plate boxes</h1></div></div><div className="box-header-actions"><button className="secondary-button" onClick={onBack}>← Clip review</button><button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻ Refresh</button></div></header>}
     {error && <div className="box-error" role="status">{error}</div>}
+    {draftWarning && <div className="box-error" role="alert">{draftWarning}</div>}
+    {draftConflict && detail && <div className="box-error" role="alert">A browser draft is from a different review revision. It is retained here; editing is paused to protect it.
+      <details><summary>Show saved plate text</summary>{draftConflict.tracks.map((track) => <div key={track.id}>{track.id}: {track.plate_text || "(empty)"}</div>)}</details>
+      <button className="secondary-button" disabled={draftConflict.tracks.length !== tracks.length || !tracks.every((track) => draftConflict.tracks.some((choice) => choice.id === track.id))} onClick={() => {
+        const restored = { ...draftConflict, revision: detail.revision };
+        const nextTracks = tracks.map((track) => ({ ...track, ...restored.tracks.find((choice) => choice.id === track.id) }));
+        persistDraft(detail.clip.id, restored); setTracks(nextTracks); setSettings(restored.settings); setDraftConflict(null);
+      }}>Restore browser draft</button>
+      <button className="secondary-button" onClick={() => {
+        if (window.confirm("Discard the browser draft for this clip? This cannot be undone.")) {
+          if (clearBoxDraft(detail.clip.id)) { setDraftConflict(null); setDraftWarning(""); }
+          else setDraftWarning("The browser draft could not be removed.");
+        }
+      }}>Discard browser draft</button>
+    </div>}
+    {invalidDraft && detail && <div className="box-error"><button className="secondary-button" onClick={() => {
+      if (window.confirm("Discard the unreadable browser draft for this clip? This cannot be undone.")) {
+        if (clearBoxDraft(detail.clip.id)) { setInvalidDraft(false); setDraftWarning(""); }
+        else setDraftWarning("The browser draft could not be removed.");
+      }
+    }}>Discard unreadable draft</button></div>}
     {!detail ? <section className="box-library"><nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>{libraryView === "ocr" ? <OcrQueue clips={clips} models={ocrModels} onOpenClip={selectClip} /> : <><div className="box-library-heading"><div><p className="eyebrow">PLATE DATASET</p><h2>Plate clips</h2><p>Filter by review and segmentation status. Complete means a reviewer clicked Done.</p></div><span className="box-count">{filteredClips.length} of {clips.length} clips</span></div>
       <div className="box-library-controls"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="complete">Complete</option><option value="need_label">Need label</option><option value="closed_without_export">Closed without export</option><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></select></label><div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div></div>
       {batchProgress && <div className="batch-progress" role="status"><span>Adding clips to segmentation queue one at a time</span><strong>{batchProgress.done} / {batchProgress.total}</strong><i style={{ width: `${batchProgress.done / batchProgress.total * 100}%` }} /></div>}
@@ -545,29 +647,29 @@ export default function BoxReview({
         {(framePreview || videoFailed) && !showDecodedFrame && <div className="box-frame-loading" role="status">{frameLoading ? "Loading decoded source frame…" : "Decoded source frame unavailable"}</div>}
         {showBoxes && <svg className="box-overlay" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} viewBox={`0 0 ${detail.meta.width} ${detail.meta.height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Detected plate boxes">{visibleTracks.map((track) => { const detection = activeDetection(track); if (!detection) return null; const active = selectedTrack === track.id; return <g key={track.id} data-track-id={track.id} onClick={() => { if (!didPan.current) focusTrackInput(track.id); }} className={active ? "box-active" : ""}><rect x={detection.x_min} y={detection.y_min} width={detection.x_max - detection.x_min} height={detection.y_max - detection.y_min} /><text x={detection.x_min} y={Math.max(16, detection.y_min - 7)}>{track.id} · {(detection.confidence * 100).toFixed(0)}%</text></g>; })}</svg>}
       </div><div className="box-shortcuts-hint"><kbd>Space</kbd> Play · <kbd>←/→</kbd> Frame · <kbd>↑/↓</kbd> Track · <kbd>Enter</kbd> Label · <kbd>X</kbd> Include · <kbd>G</kbd> Jump · <kbd>B</kbd> Boxes · <kbd>F</kbd> Frame · <kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Done · <kbd>N/P</kbd> Clip</div><div className="box-transport"><button aria-label={playing ? "Pause clip" : "Play clip"} onClick={togglePlay}>{playing ? "Ⅱ" : "▶"}</button><input aria-label="Clip timeline" type="range" min="0" max={duration || 1} step="1" value={Math.min(currentMs, duration)} onChange={(event) => seekToMs(Number(event.target.value))} /><span>{clock(currentMs)}</span><button className="preview-toggle" onClick={toggleFramePreview}>{framePreview ? "Video" : "Frame preview"}</button><button className="preview-toggle" aria-pressed={showBoxes} onClick={() => setShowBoxes((shown) => !shown)}>{showBoxes ? "Hide boxes" : "Show boxes"}</button></div></section>
-      <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions"><button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); setTracksExpanded(true); }}>Review plate candidates</button></div></div>{!tracksExpanded && (tracks.length ? <div className="track-list">{tracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={ocr.result?.suggestions?.find((item) => item.id === track.id)} stale={ocr.result?.stale ?? false} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{visibleTracks.find((item) => item.id === track.id)?.detections.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
+      <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions"><button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); setTracksExpanded(true); }}>Review plate candidates</button></div></div>{!tracksExpanded && (tracks.length ? <div className="track-list">{tracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={ocr.result?.suggestions?.find((item) => item.id === track.id)} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{visibleTracks.find((item) => item.id === track.id)?.detections.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
         <section className="box-panel box-settings">
           <details className="box-settings-details" open>
             <summary className="box-panel-title"><div><p className="eyebrow">REVIEW FILTERS</p><h3>Box filtering</h3></div><span className="box-small-note">Toggle</span></summary>
             <div className="box-settings-body">
               <p className="box-filter-disclaimer">These filters affect boxes shown and exported. They do not rerun SAM.</p>
-              <label>Minimum confidence <output>{settings.min_confidence.toFixed(2)}</output><input disabled={jobIsActive} aria-label="Minimum confidence" type="range" min="0" max="1" step="0.01" value={settings.min_confidence} onChange={(event) => updateSetting("min_confidence", Number(event.target.value))} /><small>Ignore detections with a lower confidence score.</small></label>
-              <label>Maximum box area <output>{(settings.max_area_fraction * 100).toFixed(1)}%</output><input disabled={jobIsActive} aria-label="Maximum area fraction" type="range" min="0.001" max="0.25" step="0.001" value={settings.max_area_fraction} onChange={(event) => updateSetting("max_area_fraction", Number(event.target.value))} /><small>Drop boxes larger than this share of the full frame.</small></label>
-              <label>Maximum size ratio <output>{settings.max_size_ratio.toFixed(1)}×</output><input disabled={jobIsActive} aria-label="Maximum size ratio" type="range" min="1" max="10" step="0.1" value={settings.max_size_ratio} onChange={(event) => updateSetting("max_size_ratio", Number(event.target.value))} /><small>Drop boxes much larger or smaller than nearby median width or height.</small></label>
-              <label>Median jitter <span>px</span><input disabled={jobIsActive} aria-label="Median jitter" type="number" min="0" max="100" step="1" value={settings.jitter_px} onChange={(event) => updateSetting("jitter_px", Number(event.target.value))} /><small>Smooth small box-edge changes within this many pixels. Larger changes remain as detected.</small></label>
-              <label>Smoothing window <span>frames</span><input disabled={jobIsActive} aria-label="Smoothing window" type="number" min="0" max="30" step="1" value={settings.smoothing_radius} onChange={(event) => updateSetting("smoothing_radius", Number(event.target.value))} /><small>Compare a detection with neighbors within this many frames.</small></label>
-              <label>Minimum track length <span>frames</span><input disabled={jobIsActive} aria-label="Minimum frames" type="number" min="1" max="10000" step="1" value={settings.minimum_frames} onChange={(event) => updateSetting("minimum_frames", Number(event.target.value))} /><small>Keep tracks with at least this many frames after filtering.</small></label>
+              <label>Minimum confidence <output>{settings.min_confidence.toFixed(2)}</output><input disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label="Minimum confidence" type="range" min="0" max="1" step="0.01" value={settings.min_confidence} onChange={(event) => updateSetting("min_confidence", Number(event.target.value))} /><small>Ignore detections with a lower confidence score.</small></label>
+              <label>Maximum box area <output>{(settings.max_area_fraction * 100).toFixed(1)}%</output><input disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label="Maximum area fraction" type="range" min="0.001" max="0.25" step="0.001" value={settings.max_area_fraction} onChange={(event) => updateSetting("max_area_fraction", Number(event.target.value))} /><small>Drop boxes larger than this share of the full frame.</small></label>
+              <label>Maximum size ratio <output>{settings.max_size_ratio.toFixed(1)}×</output><input disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label="Maximum size ratio" type="range" min="1" max="10" step="0.1" value={settings.max_size_ratio} onChange={(event) => updateSetting("max_size_ratio", Number(event.target.value))} /><small>Drop boxes much larger or smaller than nearby median width or height.</small></label>
+              <label>Median jitter <span>px</span><input disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label="Median jitter" type="number" min="0" max="100" step="1" value={settings.jitter_px} onChange={(event) => updateSetting("jitter_px", Number(event.target.value))} /><small>Smooth small box-edge changes within this many pixels. Larger changes remain as detected.</small></label>
+              <label>Smoothing window <span>frames</span><input disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label="Smoothing window" type="number" min="0" max="30" step="1" value={settings.smoothing_radius} onChange={(event) => updateSetting("smoothing_radius", Number(event.target.value))} /><small>Compare a detection with neighbors within this many frames.</small></label>
+              <label>Minimum track length <span>frames</span><input disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label="Minimum frames" type="number" min="1" max="10000" step="1" value={settings.minimum_frames} onChange={(event) => updateSetting("minimum_frames", Number(event.target.value))} /><small>Keep tracks with at least this many frames after filtering.</small></label>
               <p className="box-hint">Boxes with plate text auto-include; toggle anytime. Review each OCR suggestion before accepting it.{jobIsActive && " Editing is paused while segmentation runs."}</p>
             </div>
           </details>
         </section>
-        <div className="box-actions"><button className="secondary-button" onClick={() => void save()} disabled={saving || jobIsActive}>{saving ? "Saving…" : "Save review"}</button><button className="primary-button" onClick={() => void segment()} disabled={jobIsActive || detail.clip.status === "complete"}>{jobIsActive ? "Segmentation running" : detail.clip.status === "complete" ? "Segmentation complete" : "Segment plates"}</button>{detail.clip.review_state === "closed_without_export" && <button className="secondary-button" onClick={() => void reopenReview()} disabled={saving || jobIsActive}>Reopen review</button>}<button className="secondary-button" onClick={() => void closeReview()} disabled={saving || jobIsActive || detail.clip.status !== "complete"}>Close review without export</button><button className="export-dataset" onClick={() => void markDone()} disabled={saving || jobIsActive || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export"}>{saving ? "Saving…" : detail.clip.review_state === "complete" ? "Done · overwrite saved version" : "Done"}</button><button className="secondary-button next-clip-action" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next clip <kbd>N</kbd></button>{doneMessage && <p className="done-message" role="status">{doneMessage}</p>}</div>
+        <div className="box-actions"><button className="secondary-button" onClick={() => void save()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing}>{saving ? "Saving…" : "Save review"}</button><button className="primary-button" onClick={() => void segment()} disabled={jobIsActive || detail.clip.status === "complete"}>{jobIsActive ? "Segmentation running" : detail.clip.status === "complete" ? "Segmentation complete" : "Segment plates"}</button>{detail.clip.review_state === "closed_without_export" && <button className="secondary-button" onClick={() => void reopenReview()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing}>Reopen review</button>}<button className="secondary-button" onClick={() => void closeReview()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete"}>Close review without export</button><button className="export-dataset" onClick={() => void markDone()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export"}>{saving ? "Saving…" : detail.clip.review_state === "complete" ? "Done · overwrite saved version" : "Done"}</button><button className="secondary-button next-clip-action" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next clip <kbd>N</kbd></button>{doneMessage && <p className="done-message" role="status">{doneMessage}</p>}</div>
       </aside></div>
       </div>
       {tracksExpanded && <section className="candidate-review-screen" aria-label="Plate candidate review">
         <header className="candidate-review-header">
           <div><p className="eyebrow">PLATE REVIEW</p><h2>Review plate candidates</h2><p>{detail.clip.name} · {tracks.filter((track) => track.plate_text.trim()).length} of {tracks.length} candidates have text</p></div>
-          <div className="candidate-review-toolbar"><button type="button" className="secondary-button" onClick={() => setTracksExpanded(false)}>← Back to clip editor</button><button type="button" className="primary-button" disabled={saving || jobIsActive} onClick={() => void save()}>{saving ? "Saving…" : "Save review"}</button></div>
+          <div className="candidate-review-toolbar"><button type="button" className="secondary-button" onClick={() => setTracksExpanded(false)}>← Back to clip editor</button><button type="button" className="primary-button" disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing} onClick={() => void save()}>{saving ? "Saving…" : "Save review"}</button></div>
         </header>
         {reviewMessage && <p className="candidate-review-intro" role="status">{reviewMessage}</p>}
         <p className="candidate-review-intro">Review each plate image and confirm or edit the text. Changes are saved as a draft until you save the review.</p>
@@ -575,13 +677,13 @@ export default function BoxReview({
           const suggestion = ocr.result?.suggestions?.find((item) => item.id === track.id);
           const detection = track.detections[0];
           return <article className={`candidate-card ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} ref={(el) => { trackRowRefs.current[track.id] = el; }}>
-            <div className="candidate-card-top"><label><input type="checkbox" disabled={jobIsActive} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /> Candidate {track.id}</label><span>{visibleTracks.find((item) => item.id === track.id)?.detections.length ?? 0} frames</span></div>
+            <div className="candidate-card-top"><label><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /> Candidate {track.id}</label><span>{visibleTracks.find((item) => item.id === track.id)?.detections.length ?? 0} frames</span></div>
             <div className="candidate-card-evidence">
               {!suggestion?.crops.length && !detection && <p>Plate image unavailable.</p>}
               {!suggestion?.crops.length && detection && <PlateCrop key={`${detail.clip.id}-${detection.timestamp_ms}`} clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} timestampMs={detection.timestamp_ms} box={[detection.x_min, detection.y_min, detection.x_max, detection.y_max]} label={`Candidate ${track.id} at frame ${detection.frame}`} />}
-              <OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestion} stale={ocr.result?.stale ?? false} disabled={jobIsActive} showMissing onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} />
+              <OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestion} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} showMissing onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} />
             </div>
-            <label className="candidate-label">Plate text<input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; updateTrack(track.id, { plate_text: value, selected: value.trim().length > 0 }); }} onKeyDown={(event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); cycleTrack(event.key === "ArrowDown" ? 1 : -1, true); } }} /></label>
+            <label className="candidate-label">Plate text<input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; updateTrack(track.id, { plate_text: value, selected: value.trim().length > 0 }); }} onKeyDown={(event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); cycleTrack(event.key === "ArrowDown" ? 1 : -1, true); } }} /></label>
             <div className="candidate-card-actions"><button type="button" className="secondary-button" disabled={!detection} onClick={() => { setSelectedTrack(track.id); seekToTrack(track.id); setTracksExpanded(false); }}>View in clip</button></div>
           </article>;
         })}</div> : <div className="candidate-review-empty">No candidates yet. Run segmentation in the clip editor to find plates.</div>}
