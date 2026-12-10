@@ -369,6 +369,37 @@ describe("Plate boxes", () => {
     expect(filterSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("caps visible OCR crops per card at two until expanded", async () => {
+    const crops = Array.from({ length: 5 }, (_, index) => ({
+      frame: index,
+      timestamp_ms: index * 40,
+      box: [100, 200, 220, 240] as [number, number, number, number],
+      sharpness: 10 - index,
+      text: "B 123 CD",
+      confidence: 0.95,
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([clip]);
+      if (path === "/api/boxes/ocr/models") return response({ models: [{ id: "model-1", label: "Model 1" }], default_model: "model-1" });
+      if (path.includes("/ocr?")) return response({ job: null, stale: false, suggestions: [{ id: "box-01", text: "B 123 CD", confidence: 0.95, crops }] });
+      return response(detail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    await screen.findByText("OCR: B 123 CD · 95%");
+
+    const card = screen.getByRole("textbox", { name: "Plate text for box box-01" }).closest("article")!;
+    expect(within(card).getAllByRole("img", { name: /Plate crop at frame/ })).toHaveLength(2);
+    await user.click(within(card).getByRole("button", { name: "Show all 5 crops" }));
+    expect(within(card).getAllByRole("img", { name: /Plate crop at frame/ })).toHaveLength(5);
+    await user.click(within(card).getByRole("button", { name: "Show fewer crops" }));
+    expect(within(card).getAllByRole("img", { name: /Plate crop at frame/ })).toHaveLength(2);
+  });
+
   it("paginates large candidate lists and restores page and scroll position on return", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const manyTracks = Array.from({ length: 30 }, (_, index) => ({
