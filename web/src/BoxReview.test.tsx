@@ -344,6 +344,31 @@ describe("Plate boxes", () => {
     expect(filterSpy).toHaveBeenCalledTimes(2);
   });
 
+  it("merges compact Save review responses without re-filtering detections", async () => {
+    const detections = [...detail.tracks[0].detections];
+    const filterSpy = vi.spyOn(detections, "filter");
+    const clipDetail = { ...detail, tracks: [{ ...detail.tracks[0], detections }] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([clip]);
+      if (path.endsWith("/review") && init?.method === "PUT") {
+        return response({ revision: 8, review_state: "need_label", tracks: [{ id: "box-01", selected: true, plate_text: "B 1234 CD" }], settings: detail.settings });
+      }
+      return response(clipDetail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "b 1234 cd");
+    await user.click(screen.getByRole("button", { name: "Save review" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B 1234 CD"));
+    expect(localStorage.getItem("plate-box-draft:clip-1")).toBeNull();
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("paginates large candidate lists and restores page and scroll position on return", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const manyTracks = Array.from({ length: 30 }, (_, index) => ({

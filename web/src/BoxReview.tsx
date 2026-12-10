@@ -3,7 +3,7 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import { api, json } from "./api";
 import { clearBoxDraft, readBoxDraft, writeBoxDraft } from "./box-draft";
 import type { BoxDraft } from "./box-draft";
-import type { BoxClip, BoxClipDetail, BoxDoneResult, BoxSettings, BoxTrack, Detection } from "./box-contracts";
+import type { BoxClip, BoxClipDetail, BoxDoneResult, BoxSaveResult, BoxSettings, BoxTrack, Detection } from "./box-contracts";
 import "./BoxReview.css";
 import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, useOcr, useOcrModels } from "./OcrJobs";
 
@@ -251,7 +251,7 @@ export default function BoxReview({
   const filteredDetectionsById = useMemo(() => {
     if (!detail) return new Map<string, Detection[]>();
     return new Map(detail.tracks.map((track) => [track.id, filteredDetections(track, settings, detail.meta.width, detail.meta.height)]));
-  }, [detail, settings]);
+  }, [detail?.tracks, settings, detail?.meta.width, detail?.meta.height]);
   const suggestionsById = useMemo(
     () => new Map((ocr.result?.suggestions ?? []).map((item) => [item.id, item])),
     [ocr.result],
@@ -446,7 +446,7 @@ export default function BoxReview({
     const saveVersion = draftVersions.current[clipId] ?? 0;
     setSaving(true); setError(""); setReviewMessage("");
     try {
-      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(clipId)}/review`, json("PUT", {
+      const saved = await api<BoxSaveResult>(`/api/boxes/clips/${encodeURIComponent(clipId)}/review`, json("PUT", {
         expected_revision: detail.revision,
         tracks: tracks.map(({ id, selected, plate_text }) => ({ id, selected, plate_text })),
         settings,
@@ -471,8 +471,16 @@ export default function BoxReview({
         }
       }
       if (activeClip.current === clipId) {
-        setDetail(saved);
-        if (!hasNewerEdits) { setTracks(saved.tracks); setSettings(saved.settings); }
+        const reviewStateValue = saved.review_state ?? "need_label";
+        setDetail((current) => current && current.clip.id === clipId ? { ...current, revision: saved.revision, clip: { ...current.clip, review_state: reviewStateValue } } : current);
+        if (!hasNewerEdits) {
+          const savedById = new Map(saved.tracks.map((choice) => [choice.id, choice]));
+          setTracks((current) => current.map((track) => {
+            const choice = savedById.get(track.id);
+            return choice ? { ...track, selected: choice.selected, plate_text: choice.plate_text } : track;
+          }));
+          setSettings(saved.settings);
+        }
         setDoneMessage(""); setReviewMessage(hasNewerEdits ? "Earlier changes saved. Newer edits remain in this browser." : "Review saved.");
       }
       await refreshClips(); return !hasNewerEdits;

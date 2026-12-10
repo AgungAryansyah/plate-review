@@ -120,6 +120,17 @@ pub struct SaveBody {
     tracks: Vec<Choice>,
     settings: Settings,
 }
+#[derive(Serialize)]
+pub struct SaveResult {
+    pub revision: i64,
+    pub review_state: String,
+    pub tracks: Vec<Choice>,
+    pub settings: Settings,
+}
+#[derive(Deserialize)]
+struct TrackIdOnly {
+    id: String,
+}
 #[derive(Deserialize)]
 pub struct DoneBody {
     expected_revision: i64,
@@ -516,22 +527,49 @@ pub async fn save(
     Extension(_user): Extension<UserView>,
     Path(id): Path<String>,
     Json(mut body): Json<SaveBody>,
-) -> Result<Json<Detail>, ApiError> {
+) -> Result<Json<SaveResult>, ApiError> {
     validate_settings(&body.settings)?;
-    let d = detail(&state, &id).await?;
-    let choices = validate_review(&d, &mut body.tracks)?;
-    let update=sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=NULL,closed_without_export=0,revision=revision+1 WHERE id=? AND revision=?")
-        .bind(serde_json::to_string(&choices).map_err(ApiError::internal)?).bind(serde_json::to_string(&body.settings).map_err(ApiError::internal)?).bind(&id).bind(body.expected_revision).execute(&state.pool).await.map_err(ApiError::internal)?;
+    let tracks_json =
+        sqlx::query_scalar::<_, String>("SELECT tracks_json FROM box_clips WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Clip not found"))?;
+    let track_ids: Vec<TrackIdOnly> =
+        serde_json::from_str(&tracks_json).map_err(ApiError::internal)?;
+    let choices =
+        validate_track_choices(track_ids.iter().map(|t| t.id.as_str()), &mut body.tracks)?;
+    let update = sqlx::query("UPDATE box_clips SET review_json=?,settings_json=?,reviewed_at_ms=NULL,closed_without_export=0,revision=revision+1 WHERE id=? AND revision=?")
+        .bind(serde_json::to_string(&choices).map_err(ApiError::internal)?)
+        .bind(serde_json::to_string(&body.settings).map_err(ApiError::internal)?)
+        .bind(&id)
+        .bind(body.expected_revision)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
     if update.rows_affected() == 0 {
         return Err(ApiError::conflict(
             "This clip was updated in another session. Reload before saving.",
         ));
     }
-    Ok(Json(detail(&state, &id).await?))
+    Ok(Json(SaveResult {
+        revision: body.expected_revision + 1,
+        review_state: "need_label".into(),
+        tracks: choices,
+        settings: body.settings,
+    }))
 }
 
 fn validate_review(d: &Detail, tracks: &mut [Choice]) -> Result<Vec<Choice>, ApiError> {
-    let valid: HashSet<_> = d.tracks.iter().map(|t| t.id.as_str()).collect();
+    validate_track_choices(d.tracks.iter().map(|t| t.id.as_str()), tracks)
+}
+
+fn validate_track_choices<'a>(
+    track_ids: impl Iterator<Item = &'a str>,
+    tracks: &mut [Choice],
+) -> Result<Vec<Choice>, ApiError> {
+    let valid: HashSet<_> = track_ids.collect();
     let mut seen = HashSet::new();
     for c in tracks.iter_mut() {
         c.plate_text = c
@@ -1473,6 +1511,87 @@ mod tests {
         let wide_bytes = wide.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&wide_bytes[..2], b"\xff\xd8");
         assert_eq!(image_size("wide.jpg", &wide_bytes), (420, 263));
+    }
+
+    #[tokio::test]
+    async fn save_returns_compact_result_and_enforces_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("source");
+        let export_dir = temp.path().join("exports");
+        let state_dir = temp.path().join("state");
+        for p in [&source_dir, &export_dir, &state_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let pool = crate::db::connect(&state_dir.join("test.sqlite"))
+            .await
+            .unwrap();
+        let tracks = vec![Track {
+            id: "box-01".into(),
+            selected: false,
+            plate_text: String::new(),
+            detections: vec![det(0, 100., 30.)],
+        }];
+        sqlx::query("INSERT INTO box_clips(id,source_video_id,export_job_id,name,relative_path,bytes,duration_ms,tracks_json,reviewed_at_ms,revision,created_at_ms) VALUES('clip','recording','export','clip.mp4','clip.mp4',100,200,?,1234,3,0)")
+            .bind(serde_json::to_string(&tracks).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = AppState {
+            pool,
+            settings: crate::config::Settings {
+                source_dir,
+                state_dir,
+                export_dir,
+                web_dir: temp.path().join("web"),
+                bind: "127.0.0.1:0".parse().unwrap(),
+                app_origin: "http://127.0.0.1".into(),
+                secure_cookie: false,
+                trust_proxy_headers: false,
+            },
+            login_limiter: crate::auth::LoginLimiter::default(),
+        };
+        let user = UserView {
+            id: "test".into(),
+            username: "test".into(),
+            role: "reviewer".into(),
+        };
+        let saved = save(
+            State(state.clone()),
+            Extension(user.clone()),
+            Path("clip".into()),
+            Json(SaveBody {
+                expected_revision: 3,
+                tracks: vec![Choice {
+                    id: "box-01".into(),
+                    selected: true,
+                    plate_text: "  b 123  cd ".into(),
+                }],
+                settings: Settings::default(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(saved.revision, 4);
+        assert_eq!(saved.review_state, "need_label");
+        assert_eq!(saved.tracks[0].plate_text, "B 123 CD");
+
+        let conflict = save(
+            State(state),
+            Extension(user),
+            Path("clip".into()),
+            Json(SaveBody {
+                expected_revision: 3,
+                tracks: vec![Choice {
+                    id: "box-01".into(),
+                    selected: true,
+                    plate_text: "B 123 CD".into(),
+                }],
+                settings: Settings::default(),
+            }),
+        )
+        .await;
+        assert!(conflict.is_err());
     }
 }
 

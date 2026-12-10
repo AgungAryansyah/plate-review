@@ -18,6 +18,13 @@ export interface BoxDoneResult {
   saved_to: string;
 }
 
+export interface BoxSaveResult {
+  revision: number;
+  review_state: BoxClip["review_state"];
+  tracks: Pick<BoxTrack, "id" | "selected" | "plate_text">[];
+  settings: BoxSettings;
+}
+
 export interface Detection {
   frame: number;
   timestamp_ms: number;
