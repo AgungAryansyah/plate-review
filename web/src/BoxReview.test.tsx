@@ -400,6 +400,40 @@ describe("Plate boxes", () => {
     expect(within(card).getAllByRole("img", { name: /Plate crop at frame/ })).toHaveLength(2);
   });
 
+  it("marks a clip Done directly from the candidate review screen", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([clip]);
+      if (path.endsWith("/done") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        return response({
+          clip: {
+            ...detail,
+            revision: 8,
+            clip: { ...clip, review_state: "complete" as const },
+            tracks: [{ ...detail.tracks[0], ...body.tracks[0] }],
+          },
+          saved_to: "dataset-exports/drive-a-clip",
+        });
+      }
+      return response(detail);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    await user.click(screen.getByRole("button", { name: "Review plate candidates" }));
+    await user.type(screen.getByRole("textbox", { name: "Plate text for box box-01" }), "B 999 ZZ");
+    await user.click(screen.getByRole("button", { name: "Done" }));
+
+    const reviewRegion = screen.getByRole("region", { name: "Plate candidate review" });
+    expect(await within(reviewRegion).findByText(/Saved on this PC/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Done · overwrite saved version" })).toBeInTheDocument();
+    expect(localStorage.getItem("plate-box-draft:clip-1")).toBeNull();
+  });
+
   it("paginates large candidate lists and restores page and scroll position on return", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const manyTracks = Array.from({ length: 30 }, (_, index) => ({

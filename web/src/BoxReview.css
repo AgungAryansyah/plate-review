@@ -180,6 +180,7 @@
 .candidate-card-evidence > svg, .candidate-card-evidence > img { width: min(100%, 420px); height: auto; max-height: 220px; object-fit: contain; border: 1px solid #343a43; border-radius: 6px; background: #08090b; }
 .candidate-card.focused { border-color: #75d9c4; }
 .candidate-review-toolbar button { min-height: 40px; padding: 0 16px; font-size: 14px; }
+.candidate-review-screen .done-message { max-width: 1440px; margin: 0 auto 16px; font-size: 14px; }
 
 .candidate-card .secondary-button { min-height: 40px; padding: 0 12px; font-size: 14px; }
 .candidate-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; max-width: 1440px; margin: 16px auto; color: #c1c8d0; font-size: 13px; }
