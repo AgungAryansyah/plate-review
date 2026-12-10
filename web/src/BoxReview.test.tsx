@@ -434,6 +434,37 @@ describe("Plate boxes", () => {
     expect(localStorage.getItem("plate-box-draft:clip-1")).toBeNull();
   });
 
+  it("changes video playback speed and Frame preview FPS", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(detail)));
+    const user = userEvent.setup();
+    const { container } = render(<BoxReview onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
+    const video = container.querySelector("video") as HTMLVideoElement;
+    const speedButton = screen.getByRole("button", { name: "Playback speed" });
+    expect(speedButton).toHaveTextContent("1×");
+    expect(video.playbackRate).toBe(1);
+
+    await user.click(speedButton);
+    expect(speedButton).toHaveTextContent("2×");
+    expect(video.playbackRate).toBe(2);
+
+    fireEvent.keyDown(window, { key: "j" });
+    expect(speedButton).toHaveTextContent("1×");
+    expect(video.playbackRate).toBe(1);
+
+    fireEvent.keyDown(window, { key: "l" });
+    expect(speedButton).toHaveTextContent("2×");
+    expect(video.playbackRate).toBe(2);
+
+    await user.click(screen.getByRole("button", { name: "Frame preview" }));
+    const fpsSelect = screen.getByRole("combobox", { name: "Frame preview FPS" });
+    expect(fpsSelect).toHaveValue("5");
+    await user.selectOptions(fpsSelect, "15");
+    expect(fpsSelect).toHaveValue("15");
+  });
+
   it("paginates large candidate lists and restores page and scroll position on return", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const manyTracks = Array.from({ length: 30 }, (_, index) => ({

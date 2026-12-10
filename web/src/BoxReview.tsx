@@ -8,6 +8,8 @@ import "./BoxReview.css";
 import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, useOcr, useOcrModels } from "./OcrJobs";
 
 const CANDIDATES_PER_PAGE = 24;
+const PLAYBACK_RATES = [0.25, 0.5, 1, 2, 4] as const;
+const PREVIEW_FPS_OPTIONS = [2, 5, 10, 15] as const;
 
 function clock(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -98,6 +100,8 @@ export default function BoxReview({
   const [frameLoading, setFrameLoading] = useState(false);
   const [showBoxes, setShowBoxes] = useState(true);
   const [playing, setPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [previewFps, setPreviewFps] = useState<number>(5);
   const [jobLogOpen, setJobLogOpen] = useState(false);
   const framePreviewTime = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -294,13 +298,15 @@ export default function BoxReview({
 
   useEffect(() => {
     if ((!framePreview && !videoFailed) || !playing || !detail) { framePreviewTime.current = null; return; }
+    const stepMs = Math.max(1, Math.round(1000 / previewFps));
+    const pollMs = Math.max(16, Math.min(50, Math.floor(stepMs / 2)));
     let timer: number;
     const tick = () => {
       const now = performance.now();
       if (framePreviewTime.current === null) framePreviewTime.current = now;
       const elapsed = now - framePreviewTime.current;
-      if (elapsed >= 200) {
-        const delta = Math.max(200, Math.floor(elapsed / 200) * 200);
+      if (elapsed >= stepMs) {
+        const delta = Math.max(stepMs, Math.floor(elapsed / stepMs) * stepMs);
         framePreviewTime.current = now;
         setCurrentMs((ms) => {
           const next = Math.min(detail.clip.duration_ms, ms + delta);
@@ -308,11 +314,20 @@ export default function BoxReview({
           return next;
         });
       }
-      timer = window.setTimeout(tick, 50);
+      timer = window.setTimeout(tick, pollMs);
     };
-    timer = window.setTimeout(tick, 50);
+    timer = window.setTimeout(tick, pollMs);
     return () => clearTimeout(timer);
-  }, [detail, framePreview, videoFailed, playing]);
+  }, [detail, framePreview, previewFps, videoFailed, playing]);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+  }, [detail?.clip.id, playbackRate]);
+
+  const changePlaybackRate = useCallback((nextRate: number) => {
+    setPlaybackRate(nextRate);
+    if (videoRef.current) videoRef.current.playbackRate = nextRate;
+  }, []);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -670,6 +685,14 @@ export default function BoxReview({
       }
       if (key === "b") { event.preventDefault(); setShowBoxes((shown) => !shown); return; }
       if (key === "f") { event.preventDefault(); toggleFramePreview(); return; }
+      if (key === "j" || key === "l") {
+        event.preventDefault();
+        const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
+        const base = idx === -1 ? 2 : idx;
+        const next = Math.max(0, Math.min(PLAYBACK_RATES.length - 1, base + (key === "j" ? -1 : 1)));
+        changePlaybackRate(PLAYBACK_RATES[next]);
+        return;
+      }
       if (event.key === "+" || event.key === "=") { event.preventDefault(); setZoomAt(zoom * 1.25); return; }
       if (event.key === "-") { event.preventDefault(); setZoomAt(zoom / 1.25); return; }
       if (event.key === "0") { event.preventDefault(); setZoomAt(1); return; }
@@ -689,7 +712,7 @@ export default function BoxReview({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [closeCandidateScreen, currentMs, cycleTrack, detail, draftConflict, finalizing, focusTrackInput, invalidDraft, jobIsActive, jobLogOpen, markDone, openAdjacentClip, safeCandidatePage, save, saving, seekToMs, seekToTrack, selectedTrack, setZoomAt, toggleFramePreview, togglePlay, tracks, tracksExpanded, zoom]);
+  }, [changePlaybackRate, closeCandidateScreen, currentMs, cycleTrack, detail, draftConflict, finalizing, focusTrackInput, invalidDraft, jobIsActive, jobLogOpen, markDone, openAdjacentClip, playbackRate, safeCandidatePage, save, saving, seekToMs, seekToTrack, selectedTrack, setZoomAt, toggleFramePreview, togglePlay, tracks, tracksExpanded, zoom]);
 
   const frameUrl = detail ? `/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/frame?timestamp_ms=${Math.round(currentMs)}` : "";
   const showDecodedFrame = !!detail && (framePreview || videoFailed) && decodedFrame?.clipId === detail.clip.id;
@@ -752,10 +775,10 @@ export default function BoxReview({
       <div className="box-detail-heading"><button className="back-button" title="Back to clips (Esc)" onClick={() => { requestSeq.current++; setJobLogOpen(false); setDetail(null); }}>←</button><div className="box-detail-title"><p className="eyebrow">TRIMMED CLIP</p><h2>{detail.clip.name}</h2><span>{clock(duration)} · {detail.meta.width} × {detail.meta.height} · {detail.meta.fps.toFixed(2)} fps · {detail.meta.frame_count.toLocaleString()} frames</span></div><div className="box-detail-nav"><button className="secondary-button" aria-label="Previous clip" title="Previous clip (P)" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(-1)}>Prev <kbd>P</kbd></button><button className="secondary-button" aria-label="Next clip" title="Next clip (N)" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next <kbd>N</kbd></button>{activeJob && <div className="box-job-popover"><button className={`secondary-button box-job-trigger ${jobLogOpen ? "active" : ""}`} aria-expanded={jobLogOpen} aria-label="Segmentation log" onClick={() => setJobLogOpen((open) => !open)}>Log <span>{Math.round(activeJob.progress * 100)}%</span></button>{jobLogOpen && <section className="box-job-popup" role="dialog" aria-label="Segmentation progress and log" aria-live="polite"><div className="box-job-popup-head"><div className="job-title"><strong>{activeJob.phase || activeJob.status}</strong><span>{Math.round(activeJob.progress * 100)}%</span></div><button className="box-job-close" aria-label="Close segmentation log" onClick={() => setJobLogOpen(false)}>×</button></div><div className="box-progress"><i style={{ width: `${Math.round(activeJob.progress * 100)}%` }} /></div>{activeJob.error && <p className="clip-error">{activeJob.error}</p>}<div className="box-job-log-meta"><span>Segmentation log</span><span>{activeJob.logs.length} lines</span></div><pre>{activeJob.logs.length ? activeJob.logs.join("\n") : jobIsActive ? "Waiting for worker output…" : "No worker output recorded."}</pre></section>}</div>}<button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻</button><span className={`clip-status ${detail.clip.status === "complete" ? detail.clip.review_state : detail.clip.status}`}>{detail.clip.status === "complete" ? (detail.clip.review_state === "need_label" ? "Need label" : detail.clip.review_state === "closed_without_export" ? "Closed without export" : "Complete") : detail.clip.status}</span></div></div>
       <div className="box-layout"><section className="box-viewer"><div className="box-viewer-toolbar"><div><span className="live-dot" /> RAW SOURCE <span>·</span> {detail.clip.name}</div><div className="box-zoom-controls"><button aria-label="Zoom out" disabled={zoom <= 1} onClick={() => setZoomAt(zoom / 1.25)}>−</button><span>{Math.round(zoom * 100)}%</span><button aria-label="Zoom in" disabled={zoom >= 8} onClick={() => setZoomAt(zoom * 1.25)}>+</button><button onClick={() => setZoomAt(1)}>Reset</button></div><span>{clock(currentMs)} / {clock(duration)}</span></div><div className={`box-stage ${zoom > 1 ? "zoomed" : ""}`} ref={stageRef} onPointerDown={onStagePointerDown} onPointerMove={onStagePointerMove} onPointerUp={onStagePointerUp} onPointerCancel={onStagePointerUp}>
         <video ref={videoRef} className={showDecodedFrame ? "box-video-hidden" : ""} src={`/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/stream`} preload="metadata" playsInline onTimeUpdate={(event) => setCurrentMs(event.currentTarget.currentTime * 1000)} onPlay={() => { if (!framePreview && !videoFailed) setPlaying(true); }} onPause={() => { if (!framePreview && !videoFailed) setPlaying(false); }} onError={() => setVideoFailed(true)} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />
-        {showDecodedFrame && <div className="box-decoded-frame"><img draggable={false} onDragStart={(event) => event.preventDefault()} src={decodedFrame.src} alt={`Decoded source frame at ${clock(decodedFrame.timestampMs)}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />{(videoFailed || framePreview) && <span>{videoFailed ? "Video playback unavailable · showing decoded frame" : "Decoded frame preview · 5 frames per second"}{frameLoading ? " · loading next frame" : ""}</span>}</div>}
+        {showDecodedFrame && <div className="box-decoded-frame"><img draggable={false} onDragStart={(event) => event.preventDefault()} src={decodedFrame.src} alt={`Decoded source frame at ${clock(decodedFrame.timestampMs)}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />{(videoFailed || framePreview) && <span>{videoFailed ? "Video playback unavailable · showing decoded frame" : `Decoded frame preview · ${previewFps} frames per second`}{frameLoading ? " · loading next frame" : ""}</span>}</div>}
         {(framePreview || videoFailed) && !showDecodedFrame && <div className="box-frame-loading" role="status">{frameLoading ? "Loading decoded source frame…" : "Decoded source frame unavailable"}</div>}
         {showBoxes && <svg className="box-overlay" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} viewBox={`0 0 ${detail.meta.width} ${detail.meta.height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Detected plate boxes">{detail.tracks.map((track) => { const detection = activeDetection(filteredDetectionsById.get(track.id) ?? []); if (!detection) return null; const active = selectedTrack === track.id; return <g key={track.id} data-track-id={track.id} onClick={() => { if (!didPan.current) focusTrackInput(track.id); }} className={active ? "box-active" : ""}><rect x={detection.x_min} y={detection.y_min} width={detection.x_max - detection.x_min} height={detection.y_max - detection.y_min} /><text x={detection.x_min} y={Math.max(16, detection.y_min - 7)}>{track.id} · {(detection.confidence * 100).toFixed(0)}%</text></g>; })}</svg>}
-      </div><div className="box-shortcuts-hint"><kbd>Space</kbd> Play · <kbd>←/→</kbd> Frame · <kbd>↑/↓</kbd> Track · <kbd>Enter</kbd> Label · <kbd>X</kbd> Include · <kbd>G</kbd> Jump · <kbd>B</kbd> Boxes · <kbd>F</kbd> Frame · <kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Done · <kbd>N/P</kbd> Clip</div><div className="box-transport"><button aria-label={playing ? "Pause clip" : "Play clip"} onClick={togglePlay}>{playing ? "Ⅱ" : "▶"}</button><input aria-label="Clip timeline" type="range" min="0" max={duration || 1} step="1" value={Math.min(currentMs, duration)} onChange={(event) => seekToMs(Number(event.target.value))} /><span>{clock(currentMs)}</span><button className="preview-toggle" onClick={toggleFramePreview}>{framePreview ? "Video" : "Frame preview"}</button><button className="preview-toggle" aria-pressed={showBoxes} onClick={() => setShowBoxes((shown) => !shown)}>{showBoxes ? "Hide boxes" : "Show boxes"}</button></div></section>
+      </div><div className="box-shortcuts-hint"><kbd>Space</kbd> Play · <kbd>←/→</kbd> Frame · <kbd>J/L</kbd> Speed · <kbd>↑/↓</kbd> Track · <kbd>Enter</kbd> Label · <kbd>X</kbd> Include · <kbd>G</kbd> Jump · <kbd>B</kbd> Boxes · <kbd>F</kbd> Frame · <kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Done · <kbd>N/P</kbd> Clip</div><div className="box-transport"><button aria-label={playing ? "Pause clip" : "Play clip"} onClick={togglePlay}>{playing ? "Ⅱ" : "▶"}</button><input aria-label="Clip timeline" type="range" min="0" max={duration || 1} step="1" value={Math.min(currentMs, duration)} onChange={(event) => seekToMs(Number(event.target.value))} /><span>{clock(currentMs)}</span>{!framePreview && !videoFailed ? <button type="button" className="preview-toggle" aria-label="Playback speed" title="Cycle playback speed (J / L)" onClick={() => { const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]); changePlaybackRate(PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length]); }}>{playbackRate}×</button> : <select className="fps-select" aria-label="Frame preview FPS" value={previewFps} onChange={(event) => setPreviewFps(Number(event.target.value))}>{PREVIEW_FPS_OPTIONS.map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}</select>}<button className="preview-toggle" onClick={toggleFramePreview}>{framePreview ? "Video" : "Frame preview"}</button><button className="preview-toggle" aria-pressed={showBoxes} onClick={() => setShowBoxes((shown) => !shown)}>{showBoxes ? "Hide boxes" : "Show boxes"}</button></div></section>
       <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions"><button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); if (returnToCandidates && candidateReturn.current) { if (candidateReturn.current.trackId) setSelectedTrack(candidateReturn.current.trackId); setCandidatePage(candidateReturn.current.page); pendingRestoreReturn.current = true; } setTracksExpanded(true); }}>{returnToCandidates ? "Return to candidate review" : "Review plate candidates"}</button></div></div>{!tracksExpanded && (tracks.length ? <>{totalCandidatePages > 1 && <nav className="candidate-pagination sidebar-pagination" aria-label="Candidate pages"><button type="button" className="secondary-button" disabled={safeCandidatePage === 0} onClick={() => changeCandidatePage(safeCandidatePage - 1)}>Prev</button><span>Page {safeCandidatePage + 1} / {totalCandidatePages} ({candidatePageStart + 1}–{Math.min(tracks.length, candidatePageStart + pagedTracks.length)} of {tracks.length})</span><button type="button" className="secondary-button" disabled={safeCandidatePage >= totalCandidatePages - 1} onClick={() => changeCandidatePage(safeCandidatePage + 1)}>Next</button></nav>}<div className="track-list">{pagedTracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestionsById.get(track.id)} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{filteredDetectionsById.get(track.id)?.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div></> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
         <section className="box-panel box-settings">
           <details className="box-settings-details" open>
