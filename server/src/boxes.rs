@@ -439,18 +439,6 @@ fn parse_crop(query: &FrameQuery, meta: &Meta) -> Result<Option<(u32, u32, u32, 
     )))
 }
 
-const MAX_CROP_DIM: u32 = 420;
-
-fn crop_filter(x: u32, y: u32, w: u32, h: u32) -> String {
-    if w <= MAX_CROP_DIM && h <= MAX_CROP_DIM {
-        return format!("format=rgb24,crop={w}:{h}:{x}:{y}");
-    }
-    let ratio = MAX_CROP_DIM as f64 / w.max(h) as f64;
-    let sw = ((w as f64 * ratio).round() as u32).max(1);
-    let sh = ((h as f64 * ratio).round() as u32).max(1);
-    format!("format=rgb24,crop={w}:{h}:{x}:{y},scale={sw}:{sh}")
-}
-
 pub async fn frame(
     State(state): State<AppState>,
     Extension(_user): Extension<UserView>,
@@ -482,16 +470,11 @@ pub async fn frame(
     ])
     .arg(path)
     .args(["-frames:v", "1"]);
-    let (content_type, codec_args): (&str, &[&str]) = if let Some((x, y, w, h)) = crop {
-        cmd.args(["-vf", &crop_filter(x, y, w, h)]);
-        ("image/jpeg", &["-c:v", "mjpeg", "-q:v", "4"])
-    } else {
-        ("image/png", &["-c:v", "png"])
-    };
+    if let Some((x, y, w, h)) = crop {
+        cmd.args(["-vf", &format!("format=rgb24,crop={w}:{h}:{x}:{y}")]);
+    }
     let output = cmd
-        .args(["-f", "image2pipe"])
-        .args(codec_args)
-        .args(["-threads", "2", "pipe:1"])
+        .args(["-f", "image2pipe", "-c:v", "png", "-threads", "2", "pipe:1"])
         .output()
         .await
         .map_err(ApiError::internal)?;
@@ -499,7 +482,7 @@ pub async fn frame(
         return Err(ApiError::bad("Could not decode this source frame"));
     }
     Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, "image/png")
         .header(header::CACHE_CONTROL, "private, max-age=3600")
         .body(Body::from(output.stdout))
         .map_err(ApiError::internal)
@@ -1488,10 +1471,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(small.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(small.headers()[header::CONTENT_TYPE], "image/png");
         let small_bytes = small.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&small_bytes[..2], b"\xff\xd8");
-        assert_eq!(image_size("small.jpg", &small_bytes), (73, 32));
+        assert_eq!(&small_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(image_size("small.png", &small_bytes), (73, 32));
 
         let wide = frame(
             State(state),
@@ -1507,10 +1490,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(wide.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(wide.headers()[header::CONTENT_TYPE], "image/png");
         let wide_bytes = wide.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&wide_bytes[..2], b"\xff\xd8");
-        assert_eq!(image_size("wide.jpg", &wide_bytes), (420, 263));
+        assert_eq!(&wide_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(image_size("wide.png", &wide_bytes), (800, 500));
     }
 
     #[tokio::test]
