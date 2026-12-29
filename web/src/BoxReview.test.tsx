@@ -975,4 +975,44 @@ describe("Plate boxes", () => {
     expect(screen.getByRole("checkbox", { name: "Include box box-02" })).not.toBeChecked();
     expect(screen.getByRole("textbox", { name: "Plate text for box box-03" })).toHaveValue("MANUAL1");
   });
+
+  it("marks a clip unreadable from candidate review, advances to the next clip, and labels it Unreadable in the clip grid", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const auto1 = { ...clip, id: "auto-1", export_job_id: "autolabel-student-v1", name: "camera-152_clip_1.mp4", review_state: "need_label" as const };
+    const auto2 = { ...clip, id: "auto-2", export_job_id: "autolabel-student-v1", name: "camera-152_clip_2.mp4", review_state: "need_label" as const };
+    let clip1State: "need_label" | "closed_without_export" = "need_label";
+    const detail1 = () => ({ ...detail, clip: { ...auto1, review_state: clip1State }, tracks: [{ ...detail.tracks[0], id: "box-01", selected: false, plate_text: "" }] });
+    const detail2 = { ...detail, clip: auto2, tracks: [{ ...detail.tracks[0], id: "box-01", selected: false, plate_text: "" }] };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([{ ...auto1, review_state: clip1State }, auto2]);
+      if (path === "/api/boxes/clips/auto-1/close" && init?.method === "POST") {
+        clip1State = "closed_without_export";
+        return response({ ...detail1(), revision: 8 });
+      }
+      if (path === "/api/boxes/clips/auto-1") return response(detail1());
+      if (path === "/api/boxes/clips/auto-2") return response(detail2);
+      if (path === "/api/boxes/ocr/models") return response({ models: [{ id: "pp-ocrv6-medium", label: "PP-OCRv6 Medium" }], default_model: "pp-ocrv6-medium" });
+      if (path.includes("/ocr?")) return response({ job: null, stale: false, suggestions: [] });
+      return response(detail1());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<BoxReview mode="auto" onBack={() => undefined} />);
+
+    await user.click(await screen.findByRole("button", { name: /camera-152_clip_1\.mp4/ }));
+    await user.click(await screen.findByRole("button", { name: "Review plate candidates" }));
+    await user.click(await screen.findByRole("button", { name: "Unreadable & Next" }));
+
+    // Advances to clip 2 after closing clip 1
+    expect(await screen.findByRole("heading", { name: "camera-152_clip_2.mp4" })).toBeInTheDocument();
+
+    // Returning to clip list and filtering by Unreadable shows clip 1 clearly labeled Unreadable
+    await user.click(screen.getByTitle("Back to clips (Esc)"));
+    await user.selectOptions(screen.getByLabelText("Filter clips by status"), "closed_without_export");
+    const card = await screen.findByRole("button", { name: /camera-152_clip_1\.mp4/ });
+    expect(card).toHaveTextContent("Unreadable");
+    expect(screen.queryByRole("button", { name: /camera-152_clip_2\.mp4/ })).not.toBeInTheDocument();
+  });
 });
