@@ -175,11 +175,12 @@ pub async fn login(
         return Err(ApiError::unauthorized());
     }
     state.login_limiter.success(&key);
-    let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(ApiError::internal)?;
+    let (role, keybindings): (String, bool) =
+        sqlx::query_as("SELECT role,keybindings FROM users WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
     let token = Uuid::new_v4().simple().to_string();
     let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
     let now = now_ms();
@@ -189,7 +190,12 @@ pub async fn login(
     let mut response = (
         StatusCode::OK,
         Json(LoginResponse {
-            user: UserView { id, username, role },
+            user: UserView {
+                id,
+                username,
+                role,
+                keybindings,
+            },
         }),
     )
         .into_response();
@@ -208,14 +214,17 @@ pub async fn require_user(
     let token = session_token(request.headers()).ok_or_else(ApiError::unauthorized)?;
     let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
     let now = now_ms();
-    let user = sqlx::query_as::<_, (String, String, String)>("SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at_ms > ? AND u.disabled = 0")
+    let user = sqlx::query_as::<_, (String, String, String, bool)>("SELECT u.id, u.username, u.role, u.keybindings FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at_ms > ? AND u.disabled = 0")
         .bind(token_hash).bind(now).fetch_optional(&state.pool).await.map_err(ApiError::internal)?;
-    let Some((id, username, role)) = user else {
+    let Some((id, username, role, keybindings)) = user else {
         return Err(ApiError::unauthorized());
     };
-    request
-        .extensions_mut()
-        .insert(UserView { id, username, role });
+    request.extensions_mut().insert(UserView {
+        id,
+        username,
+        role,
+        keybindings,
+    });
     Ok(next.run(request).await)
 }
 
@@ -261,6 +270,25 @@ pub async fn logout(
             .map_err(ApiError::internal)?,
     );
     Ok(response)
+}
+
+#[derive(serde::Deserialize)]
+pub struct KeybindingPreference {
+    enabled: bool,
+}
+
+pub async fn set_keybindings(
+    State(state): State<AppState>,
+    axum::extract::Extension(user): axum::extract::Extension<UserView>,
+    Json(body): Json<KeybindingPreference>,
+) -> Result<StatusCode, ApiError> {
+    sqlx::query("UPDATE users SET keybindings=? WHERE id=?")
+        .bind(body.enabled)
+        .bind(user.id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn me(

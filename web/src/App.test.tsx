@@ -31,6 +31,7 @@ describe("sign-in and keyboard help", () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input);
       if (path === "/api/auth/me") return response(401, { error: "Sign in to continue" });
+      if (path === "/api/auth/keybindings") return response(204, {});
       if (path === "/api/auth/login") return response(200, { user: account });
       if (path.startsWith("/api/videos?")) return response(200, []);
       if (path === "/api/exports") return response(200, [exportJob]);
@@ -48,6 +49,12 @@ describe("sign-in and keyboard help", () => {
     await user.click(screen.getByRole("button", { name: /Export jobs/ }));
     expect(await screen.findByRole("link", { name: /camera-91_abc_clip_0-1000\.mp4/ })).toHaveAttribute("href", "/api/exports/job-1/files/camera-91_abc_clip_0-1000.mp4");
     expect(screen.getByRole("link", { name: "Download manifest" })).toHaveAttribute("href", "/api/exports/job-1/manifest");
+    const toggle = screen.getByRole("switch", { name: "Keybinding" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.keyDown(window, { key: "?" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
     fireEvent.keyDown(window, { key: "?" });
     expect(await screen.findByRole("dialog", { name: "Review without reaching for the mouse." })).toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/exports", expect.any(Object)));
@@ -81,17 +88,22 @@ describe("sign-in and keyboard help", () => {
       },
       claim: null,
     };
+    let acknowledge!: () => void;
+    const firstSave = new Promise<void>(resolve => { acknowledge = resolve; });
+    const revisions: number[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input);
-      if (path === "/api/auth/me") return response(200, { user: account });
+      if (path === "/api/auth/me") return response(200, { ...account, keybindings: true });
       if (path.startsWith("/api/videos?")) return response(200, [video]);
       if (path === "/api/videos/video-1") return response(200, { video, position_ms: 0, zoom: 1 });
       if (path === "/api/videos/video-1/claim" && init?.method === "POST") return response(200, video);
       if (path === "/api/videos/video-1/claim" && init?.method === "DELETE") return { ok: true, status: 204, json: async () => ({}) } as Response;
       if (path === "/api/videos/video-1/review" && init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
+        revisions.push(body.expected_revision);
+        if (revisions.length === 1) await firstSave;
         return response(200, {
-          revision: 2,
+          revision: revisions.length + 1,
           status: body.status,
           intervals: body.intervals,
           updated_by: "reviewer",
@@ -120,9 +132,31 @@ describe("sign-in and keyboard help", () => {
     expect(timeline).toHaveAttribute("aria-valuenow", "1000");
 
     expect(screen.getByRole("heading", { name: /Intervals/ })).toHaveTextContent("Intervals 2");
+    const player = document.querySelector("video")!;
+    player.currentTime = 1.5;
+    await user.click(screen.getByRole("button", { name: /Mark start/ }));
+    expect(screen.getByText(/Already inside/)).toBeVisible();
+    expect(screen.getByRole("button", { name: /Mark end/ })).toBeDisabled();
+    player.currentTime = 2;
+    fireEvent.keyDown(window, { key: "i" });
+    expect(screen.getByRole("button", { name: /Mark end/ })).toBeEnabled();
+    player.currentTime = 4.1;
+    fireEvent.keyDown(window, { key: "o" });
+    expect(screen.getByText(/range overlaps/)).toBeVisible();
+    expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith("/review"))).toBe(false);
+    player.currentTime = 4;
+    fireEvent.keyDown(window, { key: "o" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: /Intervals/ })).toHaveTextContent("Intervals 3"));
+    await waitFor(() => expect(revisions).toEqual([1]));
+    player.currentTime = 3;
+    fireEvent.keyDown(window, { key: "Delete" });
+    player.currentTime = 1.5;
     fireEvent.keyDown(window, { key: "Delete" });
     await waitFor(() => expect(screen.getByRole("heading", { name: /Intervals/ })).toHaveTextContent("Intervals 1"));
 
+    acknowledge();
+    await waitFor(() => expect(revisions).toEqual([1, 2]));
+    expect(screen.getByRole("heading", { name: /Intervals/ })).toHaveTextContent("Intervals 1");
     fireEvent.keyDown(window, { key: "?" });
     expect(await screen.findByRole("dialog", { name: "Review without reaching for the mouse." })).toBeInTheDocument();
 
@@ -157,7 +191,7 @@ describe("sign-in and keyboard help", () => {
     };
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input);
-      if (path === "/api/auth/me") return response(200, { user: account });
+      if (path === "/api/auth/me") return response(200, { ...account, keybindings: true });
       if (path.startsWith("/api/videos?")) return response(200, []);
       if (path === "/api/exports") return response(200, []);
       if (path === "/api/boxes/clips") return response(200, [clip]);

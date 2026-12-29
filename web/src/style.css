@@ -283,3 +283,10 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
   .welcome-steps { flex-direction: column; align-items: flex-start; gap: 9px; }
   .bottom-bar { padding: 0 10px; }.bottom-bar > div { gap: 6px; }
 }
+
+.keys-switch { display: inline-flex; align-items: center; gap: 8px; color: inherit; background: transparent; border: 0; font-size: 12px; padding: 6px 0; cursor: pointer; }
+.keys-switch span { width: 30px; height: 17px; border-radius: 12px; background: #535965; padding: 3px; }
+.keys-switch span::before { content: ""; display: block; background: white; width: 11px; height: 11px; border-radius: 50%; }
+.keys-switch[aria-checked="true"] span { background: #6bcfbd; }
+.keys-switch[aria-checked="true"] span::before { transform: translateX(13px); background: #112622; }
+.keys-off :is(.topbar,.editor-actions,.transport-right) kbd { display: none; }

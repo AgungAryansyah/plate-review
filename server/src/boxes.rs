@@ -1264,6 +1264,7 @@ mod tests {
         let response = export(
             State(state),
             Extension(UserView {
+                keybindings: false,
                 id: "test".into(),
                 username: "test".into(),
                 role: "reviewer".into(),
@@ -1417,6 +1418,7 @@ mod tests {
             login_limiter: crate::auth::LoginLimiter::default(),
         };
         let user = UserView {
+            keybindings: false,
             id: "test".into(),
             username: "test".into(),
             role: "reviewer".into(),
@@ -1534,6 +1536,7 @@ mod tests {
             login_limiter: crate::auth::LoginLimiter::default(),
         };
         let user = UserView {
+            keybindings: false,
             id: "test".into(),
             username: "test".into(),
             role: "reviewer".into(),

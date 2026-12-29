@@ -438,7 +438,7 @@ describe("Plate boxes", () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/boxes/clips" ? response([clip]) : response(detail)));
     const user = userEvent.setup();
-    const { container } = render(<BoxReview onBack={() => undefined} />);
+    const { container } = render(<BoxReview keybindings onBack={() => undefined} />);
 
     await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
     const video = container.querySelector("video") as HTMLVideoElement;
@@ -820,7 +820,7 @@ describe("Plate boxes", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup();
-    render(<BoxReview onBack={() => undefined} />);
+    render(<BoxReview keybindings onBack={() => undefined} />);
 
     await user.click(await screen.findByRole("button", { name: /drive-a-clip\.mp4/ }));
     expect(await screen.findByRole("heading", { name: /Plate candidates/ })).toBeInTheDocument();

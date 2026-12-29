@@ -144,6 +144,7 @@ pub struct ClaimView {
 
 #[derive(Serialize, Clone)]
 pub struct UserView {
+    pub keybindings: bool,
     pub id: String,
     pub username: String,
     pub role: String,

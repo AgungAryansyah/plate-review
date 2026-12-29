@@ -12,6 +12,9 @@ test("sign in, open the review workspace, and view keyboard shortcuts", async ({
   await page.getByLabel("Password").fill("correct horse battery");
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Recordings" })).toBeVisible();
+  await page.route("**/api/auth/keybindings", route => route.fulfill({ status: 204 }));
+  await page.getByRole("switch").click();
+  await expect(page.getByRole("switch")).toBeChecked();
   await page.keyboard.press("?");
   await expect(page.getByRole("dialog", { name: "Review without reaching for the mouse." })).toBeVisible();
 });

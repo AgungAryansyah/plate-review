@@ -192,6 +192,7 @@ async fn serve() -> Result<()> {
         )
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/keybindings", put(auth::set_keybindings))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_user,

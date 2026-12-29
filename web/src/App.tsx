@@ -82,6 +82,22 @@ function editableTarget(target: EventTarget | null): boolean {
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [loginName, setLoginName] = useState("");
+  const keybindings = user?.keybindings === true;
+  const [updatingKeys, setUpdatingKeys] = useState(false);
+  const [keyError, setKeyError] = useState(false);
+  async function toggleKeys() {
+    if (!user || updatingKeys) return;
+    setUpdatingKeys(true);
+    setKeyError(false);
+    try {
+      await api("/api/auth/keybindings", json("PUT", { enabled: !keybindings }));
+      setUser(current => current?.id === user.id ? { ...current, keybindings: !keybindings } : current);
+    } catch {
+      setKeyError(true);
+    } finally {
+      setUpdatingKeys(false);
+    }
+  }
   const [loginPassword, setLoginPassword] = useState("");
   const [loginError, setLoginError] = useState("");
   const [videos, setVideos] = useState<Video[]>([]);
@@ -127,7 +143,7 @@ export default function App() {
   const replayEndMs = useRef<number | null>(null);
 
   useEffect(() => { userRef.current = user; }, [user]);
-  useEffect(() => { draftRef.current = draft; }, [draft]);
+  const writes = useRef(Promise.resolve());
   useEffect(() => { detailRef.current = detail; }, [detail]);
   useEffect(() => { claimRef.current = claimHeld; }, [claimHeld]);
 
@@ -146,7 +162,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    api<{ user: User }>("/api/auth/me").then((result) => setUser(result.user)).catch(() => setUser(null));
+    api<User>("/api/auth/me").then(setUser).catch(() => setUser(null));
   }, []);
 
   useEffect(() => {
@@ -168,18 +184,24 @@ export default function App() {
   }, []);
 
   const commitLocal = useCallback(async (next: ReviewDraft, sync = true) => {
+    // Update the live snapshot before yielding. Position ticks and server
+    // acknowledgements must always build on the newest edit and revision.
     next.updatedAtMs = Date.now();
+    draftRef.current = next;
+    setDraft(next);
+    const write = writes.current.then(() => saveDraft(next));
+    writes.current = write.catch(() => undefined);
     try {
-      await saveDraft(next);
-      draftRef.current = next;
-      setDraft(next);
-      setSyncState(next.pendingMutationId ? (isOnline ? "saving" : "offline") : "saved");
-      if (sync && next.pendingMutationId) void flushRef.current();
+      await write;
+      if (sync && next.pendingMutationId && draftRef.current?.key === next.key && claimRef.current) {
+        void flushRef.current();
+      }
     } catch (reason) {
+      if (draftRef.current !== next) return;
       setSyncState("local_error");
       setError(reason instanceof Error ? reason.message : "The browser could not save this draft");
     }
-  }, [isOnline]);
+  }, []);
 
   const flush = useCallback(async () => {
     if (flushInFlight.current) return flushInFlight.current;
@@ -187,6 +209,7 @@ export default function App() {
       while (isOnline && claimRef.current) {
         const current = draftRef.current;
         if (!current?.pendingMutationId) break;
+        const sequence = openingSequence.current;
         setSyncState("saving");
         try {
           const saved = await api<Video["review"]>(`/api/videos/${current.videoId}/review`, json("PUT", {
@@ -197,15 +220,14 @@ export default function App() {
             intervals: current.intervals,
           }));
           const latest = draftRef.current;
-          if (!latest || latest.videoId !== current.videoId) break;
+          if (!latest || latest.key !== current.key || sequence !== openingSequence.current) break;
           const next = { ...latest, baseRevision: saved.revision, pendingMutationId: latest.pendingMutationId === current.pendingMutationId ? null : latest.pendingMutationId };
-          await saveDraft(next);
-          draftRef.current = next;
-          setDraft(next);
+          void commitLocal(next, false);
           setSyncState(next.pendingMutationId ? "saving" : "saved");
           setDetail((previous) => previous?.video.id === next.videoId ? { ...previous, video: { ...previous.video, review: saved } } : previous);
           void refreshVideos();
         } catch (reason) {
+          if (sequence !== openingSequence.current) break;
           if (reason instanceof ApiError && reason.status === 409) {
             claimRef.current = false;
             setClaimHeld(false);
@@ -220,7 +242,7 @@ export default function App() {
     })().finally(() => { flushInFlight.current = null; });
     flushInFlight.current = task;
     return task;
-  }, [isOnline, refreshVideos]);
+  }, [commitLocal, isOnline, refreshVideos]);
   useEffect(() => { flushRef.current = flush; }, [flush]);
   useEffect(() => { if (isOnline && draft?.pendingMutationId && claimHeld) void flushRef.current(); }, [claimHeld, draft?.pendingMutationId, isOnline]);
   useEffect(() => {
@@ -238,6 +260,7 @@ export default function App() {
     setError("");
     setActiveId(video.id);
     setDetail(null);
+    draftRef.current = null;
     setDraft(null);
     setClaimHeld(false);
     claimRef.current = false;
@@ -255,7 +278,7 @@ export default function App() {
       let acquired = false;
       if (isOnline && video.source_status === "available") {
         try {
-          await api<Video>(`/api/videos/${video.id}/claim`, json("POST", { client_id: clientIdRef.current }));
+          loaded.video = await api<Video>(`/api/videos/${video.id}/claim`, json("POST", { client_id: clientIdRef.current }));
           acquired = true;
         } catch (reason) {
           setReadOnlyReason(reason instanceof Error ? reason.message : "Another reviewer is editing this video");
@@ -272,15 +295,29 @@ export default function App() {
       const signedIn = userRef.current;
       if (!signedIn) return;
       const key = draftKey(signedIn.id, video.id);
+      await writes.current;
       const local = await loadDraft(key);
+      if (sequence !== openingSequence.current) return;
       const base = newDraft(signedIn, loaded, clientIdRef.current);
-      const restored = local?.pendingMutationId
+      // Older clients sent a review mutation for Mark start alone. If its
+      // contents already match, keep the server revision without replaying it.
+      const alreadySaved = local?.status === base.status &&
+        local.intervals.length === base.intervals.length &&
+        local.intervals.every((i, index) => {
+          const saved = base.intervals[index];
+          return saved.id === i.id && saved.start_ms === i.start_ms && saved.end_ms === i.end_ms;
+        });
+      const restored = local?.pendingMutationId && !alreadySaved
         ? { ...base, ...local, key, userId: signedIn.id, videoId: video.id, clientId: clientIdRef.current }
-        : { ...base, positionMs: local?.positionMs ?? loaded.position_ms, zoom: local?.zoom ?? loaded.zoom };
+        : { ...base, pendingStartMs: local?.baseRevision === base.baseRevision ? local.pendingStartMs : null, positionMs: local?.positionMs ?? loaded.position_ms, zoom: local?.zoom ?? loaded.zoom };
+      const start = restored.pendingStartMs;
+      if (start != null && restored.intervals.some(i => i.start_ms <= start && start < i.end_ms)) {
+        restored.pendingStartMs = null;
+      }
       setCurrentTimeMs(restored.positionMs);
       setZoom(restored.zoom);
       await commitLocal(restored, acquired);
-      if (local?.pendingMutationId && !acquired) {
+      if (restored.pendingMutationId && !acquired) {
         setSyncState(isOnline ? "conflict" : "offline");
         setReadOnlyReason(isOnline ? "Claim this video to sync its saved draft." : "Reconnect to claim this video and sync its saved draft.");
       }
@@ -330,15 +367,34 @@ export default function App() {
     void commitLocal(next);
   }, [commitLocal]);
 
-  const markIn = useCallback(() => changeVideoState((current) => ({ ...current, pendingStartMs: currentTimeMs, status: "in_progress" })), [changeVideoState, currentTimeMs]);
+  const playhead = useCallback(() => Math.round((videoRef.current?.currentTime ?? 0) * 1000), []);
+  const markIn = useCallback(() => {
+    const current = draftRef.current;
+    if (!current || !claimRef.current) return;
+    const start = playhead();
+    if (current.intervals.some(i => i.start_ms <= start && start < i.end_ms)) {
+      setError("Already inside a selected clip. Move to its end or adjust the existing clip.");
+      return;
+    }
+    setError("");
+    void commitLocal({ ...current, pendingStartMs: start }, false);
+  }, [commitLocal, playhead]);
+
   const markOut = useCallback(() => {
     const current = draftRef.current;
-    if (!current?.pendingStartMs && current?.pendingStartMs !== 0) { setError("Set an interval start with I first."); return; }
-    if (currentTimeMs <= current.pendingStartMs) { setError("The end must be after the start."); return; }
+    if (!current || !claimRef.current) return;
+    const start = current.pendingStartMs;
+    const end = playhead();
+    if (start == null) { setError("Choose Mark start first."); return; }
+    if (end <= start) { setError("The end must be after the start."); return; }
+    if (current.intervals.some(i => start < i.end_ms && end > i.start_ms)) {
+      setError("This range overlaps a selected clip. Choose a different start or end.");
+      return;
+    }
     setError("");
-    const interval: Interval = { id: createUuid(), start_ms: current.pendingStartMs, end_ms: currentTimeMs };
+    const interval: Interval = { id: createUuid(), start_ms: start, end_ms: end };
     changeVideoState((state) => ({ ...state, intervals: [...state.intervals, interval].sort((a,b) => a.start_ms-b.start_ms), pendingStartMs: null, status: "in_progress" }), true);
-  }, [changeVideoState, currentTimeMs]);
+  }, [changeVideoState, playhead]);
 
   const markReviewed = useCallback(() => {
     const current = draftRef.current;
@@ -368,12 +424,16 @@ export default function App() {
   const adjustInterval = useCallback((id: string, edge: "start_ms" | "end_ms") => {
     const interval = draftRef.current?.intervals.find((item) => item.id === id);
     if (!interval) return;
-    const time = currentTimeMs;
+    const time = playhead();
     const next = edge === "start_ms" ? { ...interval, start_ms: time } : { ...interval, end_ms: time };
     if (next.start_ms >= next.end_ms) { setError("The adjusted boundary must leave the interval longer than zero."); return; }
+    if (draftRef.current?.intervals.some(i => i.id !== id && next.start_ms < i.end_ms && next.end_ms > i.start_ms)) {
+      setError("This boundary would overlap another selected clip.");
+      return;
+    }
     setError("");
     changeVideoState((current) => ({ ...current, intervals: current.intervals.map((item) => item.id === id ? next : item).sort((a,b) => a.start_ms-b.start_ms), status: "in_progress" }), true);
-  }, [changeVideoState, currentTimeMs]);
+  }, [changeVideoState, playhead]);
 
   const replayInterval = useCallback((interval: Interval) => {
     const video = videoRef.current;
@@ -386,12 +446,11 @@ export default function App() {
   const applyDraft = useCallback(async () => {
     if (!activeId || !user || !draftRef.current || !detailRef.current) return;
     try {
-      const loaded = await api<VideoDetail>(`/api/videos/${activeId}`);
-      await api<Video>(`/api/videos/${activeId}/claim`, json("POST", { client_id: clientIdRef.current }));
+      const claimed = await api<Video>(`/api/videos/${activeId}/claim`, json("POST", { client_id: clientIdRef.current }));
       claimRef.current = true;
       setClaimHeld(true);
       const current = draftRef.current;
-      await commitLocal({ ...current, baseRevision: loaded.video.review.revision, pendingMutationId: createUuid() });
+      await commitLocal({ ...current, baseRevision: claimed.review.revision, pendingMutationId: createUuid() });
       setReadOnlyReason("");
       setSyncState("saving");
     } catch (reason) {
@@ -407,6 +466,7 @@ export default function App() {
     setClaimHeld(false);
     setActiveId(null);
     setDetail(null);
+    draftRef.current = null;
     setDraft(null);
     setError("");
   }, [activeId]);
@@ -455,6 +515,9 @@ export default function App() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
+      if (helpOpen && event.key === "Escape") { event.preventDefault(); setHelpOpen(false); return; }
+      if (!keybindings || (event.target instanceof Element && event.target.closest('[role="switch"]') && event.code === "Space")) return;
+      if (event.repeat && ["i", "o", "r", "n"].includes(event.key.toLowerCase())) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         if (!boxMode && activeId) { event.preventDefault(); void flushRef.current(); }
         return;
@@ -462,7 +525,7 @@ export default function App() {
       if (editableTarget(event.target)) return;
       if (event.key === "?") { event.preventDefault(); setHelpOpen((value) => !value); return; }
       if (event.key === "Escape") {
-        if (helpOpen) { event.preventDefault(); setHelpOpen(false); return; }
+
         if (!boxMode && activeId) { event.preventDefault(); void releaseAndClose(); }
         return;
       }
@@ -516,7 +579,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeId, boxMode, changeZoom, currentTimeMs, helpOpen, jumpNext, markIn, markOut, markReviewed, redo, releaseAndClose, removeInterval, seek, speed, togglePlay, undo, zoom]);
+  }, [keybindings, activeId, boxMode, changeZoom, currentTimeMs, helpOpen, jumpNext, markIn, markOut, markReviewed, redo, releaseAndClose, removeInterval, seek, speed, togglePlay, undo, zoom]);
 
   const handleStageWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -639,7 +702,7 @@ export default function App() {
     </main>;
   }
 
-  return <div className="app-shell">
+  return <div className={`app-shell ${keybindings ? "" : "keys-off"}`}>
     <header className="topbar">
       <div className="topbar-left">
         <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{boxMode ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
@@ -652,13 +715,17 @@ export default function App() {
       </div>
       <div className="topbar-right">
         {boxMode && boxClipName && <span className="topbar-clip-name" title={boxClipName}>{boxClipName}</span>}
+        <button type="button" className="keys-switch" role="switch" aria-checked={keybindings} disabled={updatingKeys} onClick={() => void toggleKeys()}>
+          Keybinding <span aria-hidden="true" />
+        </button>
+        {keyError && <small role="alert">Couldn’t save shortcuts. Try again.</small>}
         <span className={`network-indicator ${isOnline ? "online" : "offline"}`}>{isOnline ? "Connected" : "Offline"}</span>
         <span className="user-label">{user.username}</span>
         <button className="quiet-button" onClick={() => setHelpOpen(true)}>Shortcuts <kbd>?</kbd></button>
         <button className="quiet-button" onClick={() => void logout()}>Sign out</button>
       </div>
     </header>
-    {boxMode ? <BoxReview onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
+    {boxMode ? <BoxReview keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
     {error && !activeVideo && <div className="global-notice" role="status"><span>{error}</span><button aria-label="Dismiss message" onClick={() => setError("")}>×</button></div>}
     <main className={`workspace ${activeId ? "has-editor" : ""} ${libraryHidden ? "library-hidden" : ""}`}>
       <aside className="library-panel">
@@ -722,7 +789,7 @@ export default function App() {
             <aside className="interval-panel"><div className="interval-heading"><div><p className="eyebrow">SELECTED RANGES</p><h2>Intervals <span>{draft.intervals.length}</span></h2></div><button className="icon-button" title="Undo" disabled={!claimHeld || undoStack.current.length === 0} onClick={undo}>↶</button></div>
               <p className="interval-help">Mark only the moments where plates are visible. The export adds 0.5 seconds around each range.</p>
               <div className="interval-list">{draft.intervals.map((interval, index) => <div className="interval-card" key={interval.id}><button className="interval-open" title="Play this interval" onClick={() => replayInterval(interval)}><span className="interval-index">{String(index+1).padStart(2,"0")}</span><span className="interval-times">{fmtTime(interval.start_ms)} <i>→</i> {fmtTime(interval.end_ms)}<small>{fmtTime(interval.end_ms-interval.start_ms)} selected</small></span></button><div className="interval-tools"><button title="Set start to playhead" disabled={!claimHeld} onClick={() => adjustInterval(interval.id,"start_ms")}>I</button><button title="Set end to playhead" disabled={!claimHeld} onClick={() => adjustInterval(interval.id,"end_ms")}>O</button><button className="remove-interval" aria-label={`Delete interval ${index+1}`} disabled={!claimHeld} onClick={() => removeInterval(interval.id)}>×</button></div></div>)}
-                {draft.intervals.length === 0 && <div className="interval-empty"><span>⌁</span><strong>No intervals yet</strong><p>Pause at the first visible plate and press <kbd>I</kbd>. Press <kbd>O</kbd> after the plate leaves.</p></div>}
+                {draft.intervals.length === 0 && <div className="interval-empty"><span>⌁</span><strong>No intervals yet</strong><p>Choose Mark start when the plate appears and Mark end when it leaves.</p></div>}
               </div>
               {draft.intervals.length > 0 && <div className="interval-summary"><span>Selected time</span><strong>{fmtTime(draft.intervals.reduce((sum,interval) => sum + interval.end_ms-interval.start_ms,0))}</strong></div>}
               <div className="review-status"><span className={`status-dot ${draft.status}`} /><div><strong>{draft.status.replace("_"," ")}</strong><span>{draft.status === "reviewed" ? `Last saved ${draftRef.current?.updatedAtMs ? new Date(draftRef.current.updatedAtMs).toLocaleTimeString() : ""}` : "Mark reviewed when this file is checked"}</span></div></div>
@@ -735,6 +802,6 @@ export default function App() {
     <footer className="bottom-bar"><div><span className="disk-dot" />Original videos remain on the server</div><div>{selectedForExport.size > 0 && <button className="export-button" onClick={() => void exportSelected()}>Export {selectedForExport.size} reviewed video{selectedForExport.size === 1 ? "" : "s"} <span>↗</span></button>}<span className="footer-status">{activeJobCount ? `${activeJobCount} export job(s) running` : "Export queue idle"}</span></div></footer>
     </>}
 
-    {helpOpen && <div className="modal-backdrop" onMouseDown={(event) => { if(event.target===event.currentTarget) setHelpOpen(false); }}><section className="shortcut-modal" role="dialog" aria-modal="true" aria-labelledby="shortcut-title"><button className="modal-close" aria-label="Close" onClick={() => setHelpOpen(false)}>×</button><p className="eyebrow">{boxMode ? "PLATE BOXES WORKFLOW" : "KEYBOARD WORKFLOW"}</p><h2 id="shortcut-title">Review without reaching for the mouse.</h2>{boxMode ? <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Step 1 / 10 frames</span><kbd>← / → (Shift)</kbd><span>Change speed</span><kbd>J / L</kbd><span>Select track and jump</span><kbd>↑ / ↓ / 1–9</kbd><span>Jump to selected track</span><kbd>G</kbd><span>Edit plate text</span><kbd>Enter / E</kbd><span>Next / previous input</span><kbd>↓ / ↑ (in input)</kbd><span>Toggle include track</span><kbd>X</kbd><span>Toggle boxes / frame preview</span><kbd>B / F</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Save / mark done</span><kbd>Ctrl + S / Ctrl + Enter (D)</kbd><span>Previous / next clip</span><kbd>P / N</kbd><span>Back to clip grid</span><kbd>Esc</kbd></div> : <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Mark interval start / end</span><kbd>I / O</kbd><span>Previous / next interval</span><kbd>[ / ]</kbd><span>Delete interval at playhead</span><kbd>Delete / Backspace</kbd><span>Step 100 ms</span><kbd>← / →</kbd><span>Step 1 s / 10 s</span><kbd>Shift / Alt + arrows</kbd><span>Change speed</span><kbd>J / L</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Toggle video list</span><kbd>H</kbd><span>Undo / redo</span><kbd>Ctrl + Z / Shift</kbd><span>Save / mark reviewed / next</span><kbd>Ctrl + S / R / N</kbd><span>Close video / modal</span><kbd>Esc</kbd></div>}<p className="muted">Shortcuts pause when a text field is active. Scroll over the video to zoom around the pointer.</p></section></div>}
+    {helpOpen && <div className="modal-backdrop" onMouseDown={(event) => { if(event.target===event.currentTarget) setHelpOpen(false); }}><section className="shortcut-modal" role="dialog" aria-modal="true" aria-labelledby="shortcut-title"><button className="modal-close" aria-label="Close" onClick={() => setHelpOpen(false)}>×</button><p className="eyebrow">{boxMode ? "PLATE BOXES WORKFLOW" : "KEYBOARD WORKFLOW"}</p><h2 id="shortcut-title">Review without reaching for the mouse.</h2>{boxMode ? <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Step 1 / 10 frames</span><kbd>← / → (Shift)</kbd><span>Change speed</span><kbd>J / L</kbd><span>Select track and jump</span><kbd>↑ / ↓ / 1–9</kbd><span>Jump to selected track</span><kbd>G</kbd><span>Edit plate text</span><kbd>Enter / E</kbd><span>Next / previous input</span><kbd>↓ / ↑ (in input)</kbd><span>Toggle include track</span><kbd>X</kbd><span>Toggle boxes / frame preview</span><kbd>B / F</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Save / mark done</span><kbd>Ctrl + S / Ctrl + Enter (D)</kbd><span>Previous / next clip</span><kbd>P / N</kbd><span>Back to clip grid</span><kbd>Esc</kbd></div> : <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Mark interval start / end</span><kbd>I / O</kbd><span>Previous / next interval</span><kbd>[ / ]</kbd><span>Delete interval at playhead</span><kbd>Delete / Backspace</kbd><span>Step 100 ms</span><kbd>← / →</kbd><span>Step 1 s / 10 s</span><kbd>Shift / Alt + arrows</kbd><span>Change speed</span><kbd>J / L</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Toggle video list</span><kbd>H</kbd><span>Undo / redo</span><kbd>Ctrl + Z / Shift</kbd><span>Save / mark reviewed / next</span><kbd>Ctrl + S / R / N</kbd><span>Close video / modal</span><kbd>Esc</kbd></div>}<p className="muted">{keybindings ? "Shortcuts pause when a text field is active." : "Turn on Keybinding in the top bar to use these shortcuts."} Scroll over the video to zoom around the pointer.</p></section></div>}
   </div>;
 }

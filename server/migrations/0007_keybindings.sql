@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN keybindings INTEGER NOT NULL DEFAULT 0 CHECK (keybindings IN (0, 1));

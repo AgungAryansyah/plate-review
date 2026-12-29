@@ -46,6 +46,7 @@ export interface VideoDetail {
 }
 
 export interface User {
+  keybindings?: boolean;
   id: string;
   username: string;
   role: "admin" | "reviewer";
