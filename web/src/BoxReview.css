@@ -6,6 +6,7 @@
 .box-brand { display: flex; align-items: center; gap: 11px; }
 .box-brand h1 { margin: 4px 0 0; font-size: 14px; font-weight: 600; }
 .box-mark { display: grid; width: 35px; height: 35px; place-items: center; border: 1px solid #397e73; border-radius: 10px; color: #88dfcc; background: #19312f; font: 600 11px var(--mono); }
+.box-mark.auto-mark { border-color: #6b5835; color: #f0ca82; background: #2c2416; }
 .box-header-actions { display: flex; gap: 8px; }
 .box-error { margin: 12px 24px 0; padding: 9px 12px; border: 1px solid #633c3b; border-radius: 7px; color: #f0aaa4; background: #351f20; font-size: 11px; }
 .box-library { width: min(1150px, 100%); margin: 0 auto; padding: 32px 26px 50px; }
@@ -14,6 +15,9 @@
 .box-library-heading p:last-child { margin: 0; color: #858b95; font-size: 11px; }
 .box-count, .box-small-note { padding: 6px 9px; border: 1px solid #343841; border-radius: 20px; color: #959ba5; background: #1b1e24; font: 9px var(--mono); white-space: nowrap; }
 .box-library-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 18px 0 14px; }
+.clip-filter-group { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.auto-search-input { min-height: 30px; min-width: 190px; padding: 0 10px; border: 1px solid #343a43; border-radius: 7px; color: #e2e5ea; background: #1c1f25; font-size: 10px; }
+.auto-search-input::placeholder { color: #787f8a; }
 .clip-filter, .box-batch-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .clip-filter { color: #878d97; font-size: 10px; }
 .clip-filter select { min-height: 30px; padding: 0 28px 0 10px; border: 1px solid #343a43; border-radius: 7px; color: #c7cbd1; background: #1c1f25; cursor: pointer; font-size: 10px; }

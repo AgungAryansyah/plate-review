@@ -7,6 +7,13 @@ import BoxReview from "./BoxReview";
 
 type SyncState = "saved" | "saving" | "offline" | "conflict" | "local_error";
 type LibrarySort = "recent" | "camera" | "folder";
+type AppMode = "clips" | "boxes" | "auto";
+
+function initialAppMode(): AppMode {
+  if (window.location.hash === "#auto") return "auto";
+  if (window.location.hash === "#boxes") return "boxes";
+  return "clips";
+}
 
 type VideoGroup = { key: string; title: string | null; videos: Video[] };
 
@@ -123,7 +130,8 @@ export default function App() {
   const [selectedForExport, setSelectedForExport] = useState<Set<string>>(new Set());
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [now, setNow] = useState(Date.now());
-  const [boxMode, setBoxMode] = useState(() => window.location.hash === "#boxes");
+  const [appMode, setAppMode] = useState<AppMode>(initialAppMode);
+  const boxMode = appMode !== "clips";
   const [boxLibraryResetSeq, setBoxLibraryResetSeq] = useState(0);
   const [boxClipName, setBoxClipName] = useState<string | null>(null);
   const [libraryHidden, setLibraryHidden] = useState(false);
@@ -669,23 +677,39 @@ export default function App() {
     setBoxClipName(hasDetail ? clipName : null);
   }, []);
 
-  const openClipReview = useCallback(() => {
-    setBoxMode(false);
-    setBoxClipName(null);
+  const updateUrlHash = useCallback((mode: AppMode) => {
+    const nextHash = mode === "auto" ? "#auto" : mode === "boxes" ? "#boxes" : "";
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+    }
   }, []);
 
-  const openBoxMode = useCallback((resetToLibrary = false) => {
-    if (!boxMode) {
+  const openClipReview = useCallback(() => {
+    setAppMode("clips");
+    setBoxClipName(null);
+    updateUrlHash("clips");
+  }, [updateUrlHash]);
+
+  const openDatasetMode = useCallback((target: "boxes" | "auto", resetToLibrary = false) => {
+    if (appMode === "clips") {
       void (async () => {
         await flushRef.current().catch(() => undefined);
         await releaseAndClose();
-        setBoxMode(true);
+        setAppMode(target);
+        setBoxClipName(null);
+        updateUrlHash(target);
         if (resetToLibrary) setBoxLibraryResetSeq((seq) => seq + 1);
       })();
       return;
     }
+    if (appMode !== target) {
+      setAppMode(target);
+      setBoxClipName(null);
+      updateUrlHash(target);
+      return;
+    }
     if (resetToLibrary) setBoxLibraryResetSeq((seq) => seq + 1);
-  }, [boxMode, releaseAndClose]);
+  }, [appMode, releaseAndClose, updateUrlHash]);
 
   if (!user) {
     return <main className="login-shell">
@@ -705,11 +729,12 @@ export default function App() {
   return <div className={`app-shell ${keybindings ? "" : "keys-off"}`}>
     <header className="topbar">
       <div className="topbar-left">
-        <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{boxMode ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
+        <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{appMode === "auto" ? "Auto-labeled review" : appMode === "boxes" ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
         <nav className="topbar-nav" aria-label="Primary navigation">
-          <button className={`nav-tab ${!boxMode ? "active" : ""}`} aria-current={!boxMode ? "page" : undefined} onClick={openClipReview}>Clip review</button>
-          <button className={`nav-tab ${boxMode && !boxClipName ? "active" : ""}`} aria-current={boxMode && !boxClipName ? "page" : undefined} onClick={() => openBoxMode(true)}>Plate boxes</button>
-          {boxMode && boxClipName && <button className="nav-tab sub-tab" onClick={() => openBoxMode(true)} title={`Back to clip list from ${boxClipName}`}>Select clip</button>}
+          <button className={`nav-tab ${appMode === "clips" ? "active" : ""}`} aria-current={appMode === "clips" ? "page" : undefined} onClick={openClipReview}>Clip review</button>
+          <button className={`nav-tab ${appMode === "boxes" && !boxClipName ? "active" : ""}`} aria-current={appMode === "boxes" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("boxes", true)}>Plate boxes</button>
+          <button className={`nav-tab ${appMode === "auto" && !boxClipName ? "active" : ""}`} aria-current={appMode === "auto" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("auto", true)}>Auto review</button>
+          {boxMode && boxClipName && <button className="nav-tab sub-tab" onClick={() => openDatasetMode(appMode === "auto" ? "auto" : "boxes", true)} title={`Back to clip list from ${boxClipName}`}>Select clip</button>}
         </nav>
         <div className="jobs-popover"><button className="jobs-popover-trigger" aria-expanded={jobsPopoverOpen} onClick={() => setJobsPopoverOpen((value) => !value)}>Export jobs <span className="jobs-active-pill">{activeJobCount}</span><i>{jobsPopoverOpen ? "⌃" : "⌄"}</i></button>{jobsPopoverOpen && <div className="jobs-popover-panel"><div className="jobs-popover-heading"><strong>Clip exports</strong><span>{activeJobCount} active · {jobs.length} total</span></div>{jobs.length ? jobs.map((job) => <div className="job-row" key={job.id}><div className="job-line"><span>{job.status === "complete" ? "Export complete" : job.phase}</span><b>{job.status === "complete" ? "DONE" : `${Math.round(job.progress*100)}%`}</b></div><div className="job-progress"><i style={{ width: `${job.progress*100}%` }} /></div>{job.error && <span className="job-error">{job.error}</span>}{job.items.filter((item) => item.error).map((item) => <span className="job-error" key={item.id}>{item.video_id.slice(0,8)}: {item.error}</span>)}{job.items.flatMap((item) => item.outputs).map((output) => <a className="output-link" key={`${job.id}-${output.file_name}`} href={`/api/exports/${job.id}/files/${encodeURIComponent(output.file_name)}`} download={output.file_name}>{output.file_name}<span>{humanBytes(output.bytes)}</span></a>)}{(job.status === "complete" || job.status === "failed") && <a className="manifest-link" href={`/api/exports/${job.id}/manifest`} download={`${job.id}-manifest.json`}>Download manifest</a>}{job.status === "failed" && <button className="small-button" onClick={() => void api<ExportJob>(`/api/exports/${job.id}/retry`, json("POST", {})).then((updated) => setJobs((current) => current.map((item) => item.id === updated.id ? updated : item))).catch((reason) => setError(reason.message))}>Retry failed files</button>}</div>) : <p className="jobs-popover-empty">No clip exports yet.</p>}</div>}</div>
       </div>
@@ -725,7 +750,7 @@ export default function App() {
         <button className="quiet-button" onClick={() => void logout()}>Sign out</button>
       </div>
     </header>
-    {boxMode ? <BoxReview keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
+    {boxMode ? <BoxReview key={appMode} mode={appMode === "auto" ? "auto" : "boxes"} keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
     {error && !activeVideo && <div className="global-notice" role="status"><span>{error}</span><button aria-label="Dismiss message" onClick={() => setError("")}>×</button></div>}
     <main className={`workspace ${activeId ? "has-editor" : ""} ${libraryHidden ? "library-hidden" : ""}`}>
       <aside className="library-panel">
@@ -802,6 +827,6 @@ export default function App() {
     <footer className="bottom-bar"><div><span className="disk-dot" />Original videos remain on the server</div><div>{selectedForExport.size > 0 && <button className="export-button" onClick={() => void exportSelected()}>Export {selectedForExport.size} reviewed video{selectedForExport.size === 1 ? "" : "s"} <span>↗</span></button>}<span className="footer-status">{activeJobCount ? `${activeJobCount} export job(s) running` : "Export queue idle"}</span></div></footer>
     </>}
 
-    {helpOpen && <div className="modal-backdrop" onMouseDown={(event) => { if(event.target===event.currentTarget) setHelpOpen(false); }}><section className="shortcut-modal" role="dialog" aria-modal="true" aria-labelledby="shortcut-title"><button className="modal-close" aria-label="Close" onClick={() => setHelpOpen(false)}>×</button><p className="eyebrow">{boxMode ? "PLATE BOXES WORKFLOW" : "KEYBOARD WORKFLOW"}</p><h2 id="shortcut-title">Review without reaching for the mouse.</h2>{boxMode ? <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Step 1 / 10 frames</span><kbd>← / → (Shift)</kbd><span>Change speed</span><kbd>J / L</kbd><span>Select track and jump</span><kbd>↑ / ↓ / 1–9</kbd><span>Jump to selected track</span><kbd>G</kbd><span>Edit plate text</span><kbd>Enter / E</kbd><span>Next / previous input</span><kbd>↓ / ↑ (in input)</kbd><span>Toggle include track</span><kbd>X</kbd><span>Toggle boxes / frame preview</span><kbd>B / F</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Save / mark done</span><kbd>Ctrl + S / Ctrl + Enter (D)</kbd><span>Previous / next clip</span><kbd>P / N</kbd><span>Back to clip grid</span><kbd>Esc</kbd></div> : <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Mark interval start / end</span><kbd>I / O</kbd><span>Previous / next interval</span><kbd>[ / ]</kbd><span>Delete interval at playhead</span><kbd>Delete / Backspace</kbd><span>Step 100 ms</span><kbd>← / →</kbd><span>Step 1 s / 10 s</span><kbd>Shift / Alt + arrows</kbd><span>Change speed</span><kbd>J / L</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Toggle video list</span><kbd>H</kbd><span>Undo / redo</span><kbd>Ctrl + Z / Shift</kbd><span>Save / mark reviewed / next</span><kbd>Ctrl + S / R / N</kbd><span>Close video / modal</span><kbd>Esc</kbd></div>}<p className="muted">{keybindings ? "Shortcuts pause when a text field is active." : "Turn on Keybinding in the top bar to use these shortcuts."} Scroll over the video to zoom around the pointer.</p></section></div>}
+    {helpOpen && <div className="modal-backdrop" onMouseDown={(event) => { if(event.target===event.currentTarget) setHelpOpen(false); }}><section className="shortcut-modal" role="dialog" aria-modal="true" aria-labelledby="shortcut-title"><button className="modal-close" aria-label="Close" onClick={() => setHelpOpen(false)}>×</button><p className="eyebrow">{appMode === "auto" ? "AUTO REVIEW WORKFLOW" : boxMode ? "PLATE BOXES WORKFLOW" : "KEYBOARD WORKFLOW"}</p><h2 id="shortcut-title">Review without reaching for the mouse.</h2>{boxMode ? <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Step 1 / 10 frames</span><kbd>← / → (Shift)</kbd><span>Change speed</span><kbd>J / L</kbd><span>Select track and jump</span><kbd>↑ / ↓ / 1–9</kbd><span>Jump to selected track</span><kbd>G</kbd><span>Edit plate text</span><kbd>Enter / E</kbd><span>Next / previous input</span><kbd>↓ / ↑ (in input)</kbd><span>Toggle include track</span><kbd>X</kbd><span>Toggle boxes / frame preview</span><kbd>B / F</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Save / mark done</span><kbd>Ctrl + S / Ctrl + Enter (D)</kbd><span>Previous / next clip</span><kbd>P / N</kbd><span>Back to clip grid</span><kbd>Esc</kbd></div> : <div className="shortcut-list"><span>Play / pause</span><kbd>Space / K</kbd><span>Mark interval start / end</span><kbd>I / O</kbd><span>Previous / next interval</span><kbd>[ / ]</kbd><span>Delete interval at playhead</span><kbd>Delete / Backspace</kbd><span>Step 100 ms</span><kbd>← / →</kbd><span>Step 1 s / 10 s</span><kbd>Shift / Alt + arrows</kbd><span>Change speed</span><kbd>J / L</kbd><span>Zoom / reset</span><kbd>+ / − / 0</kbd><span>Toggle video list</span><kbd>H</kbd><span>Undo / redo</span><kbd>Ctrl + Z / Shift</kbd><span>Save / mark reviewed / next</span><kbd>Ctrl + S / R / N</kbd><span>Close video / modal</span><kbd>Esc</kbd></div>}<p className="muted">{keybindings ? "Shortcuts pause when a text field is active." : "Turn on Keybinding in the top bar to use these shortcuts."} Scroll over the video to zoom around the pointer.</p></section></div>}
   </div>;
 }

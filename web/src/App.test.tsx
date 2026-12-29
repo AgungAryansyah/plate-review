@@ -25,6 +25,7 @@ describe("sign-in and keyboard help", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    window.history.replaceState(null, "", "/");
   });
 
   it("opens the video library and shortcut guide after sign-in", async () => {
@@ -226,5 +227,54 @@ describe("sign-in and keyboard help", () => {
 
     await user.click(screen.getByRole("button", { name: "Clip review" }));
     expect(await screen.findByRole("heading", { name: "Recordings" })).toBeInTheDocument();
+  });
+
+  it("switches to Auto review from the topbar and separates autolabel clips from manual Plate boxes", async () => {
+    const manualClip = {
+      id: "clip-manual",
+      source_video_id: "video-1",
+      export_job_id: "export-1",
+      name: "manual-clip.mp4",
+      bytes: 1500,
+      duration_ms: 2100,
+      status: "complete" as const,
+      progress: 1,
+      error: null,
+      review_state: "need_label" as const,
+    };
+    const autoClip = {
+      id: "clip-auto",
+      source_video_id: "video-2",
+      export_job_id: "autolabel-student-v1",
+      name: "camera-439_auto_0-4000.mp4",
+      bytes: 2500,
+      duration_ms: 4000,
+      status: "complete" as const,
+      progress: 1,
+      error: null,
+      review_state: "need_label" as const,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/auth/me") return response(200, { ...account, keybindings: true });
+      if (path.startsWith("/api/videos?")) return response(200, []);
+      if (path === "/api/exports") return response(200, []);
+      if (path === "/api/boxes/clips") return response(200, [manualClip, autoClip]);
+      return response(404, { error: "Not found" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Recordings" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Plate boxes" }));
+    expect(await screen.findByRole("button", { name: /manual-clip\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-439_auto_0-4000\.mp4/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Auto review" }));
+    expect(await screen.findByRole("heading", { name: "Auto-labeled clips" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /camera-439_auto_0-4000\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /manual-clip\.mp4/ })).not.toBeInTheDocument();
+    expect(window.location.hash).toBe("#auto");
   });
 });

@@ -10,6 +10,17 @@ import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, useOcr, useOcr
 const CANDIDATES_PER_PAGE = 24;
 const PLAYBACK_RATES = [0.25, 0.5, 1, 2, 4] as const;
 const PREVIEW_FPS_OPTIONS = [2, 5, 10, 15] as const;
+const AUTO_ACCEPT_MIN_CONFIDENCE = 0.85;
+const cameraCollator = new Intl.Collator(undefined, { numeric: true });
+
+function isAutoClip(clip: BoxClip): boolean {
+  return clip.export_job_id.startsWith("autolabel-");
+}
+
+function extractCameraId(name: string): string | null {
+  const match = /^camera-(\d+)/i.exec(name);
+  return match ? `camera-${match[1]}` : null;
+}
 
 function clock(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -55,18 +66,23 @@ function toTrackChoices(tracks: Pick<BoxTrack, "id" | "selected" | "plate_text">
 
 export default function BoxReview({
   onBack,
+  mode = "boxes",
   keybindings = false,
   libraryResetSeq = 0,
   onDetailChange,
 }: {
   onBack: () => void;
+  mode?: "boxes" | "auto";
   keybindings?: boolean;
   libraryResetSeq?: number;
   onDetailChange?: (hasDetail: boolean, clipName: string | null) => void;
 }) {
+  const isAutoMode = mode === "auto";
   const [clips, setClips] = useState<BoxClip[]>([]);
   const [libraryView, setLibraryView] = useState<"clips" | "ocr">("clips");
-  const [statusFilter, setStatusFilter] = useState<"all" | "complete" | "closed_without_export" | "need_label" | "failed" | "unsegmented" | "processing">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "complete" | "closed_without_export" | "need_label" | "failed" | "unsegmented" | "processing">(isAutoMode ? "need_label" : "all");
+  const [cameraFilter, setCameraFilter] = useState<string>("all");
+  const [clipSearch, setClipSearch] = useState("");
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(new Set());
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [detail, setDetail] = useState<BoxClipDetail | null>(null);
@@ -120,12 +136,41 @@ export default function BoxReview({
     try { setClips(await api<BoxClip[]>("/api/boxes/clips")); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not load clips"); }
   }, []);
 
-  const queueableIds = clips.filter((clip) => clip.status === "unsegmented" || clip.status === "failed").map((clip) => clip.id);
-  const reviewState = (clip: BoxClip) => clip.status === "complete" ? clip.review_state ?? "need_label" : clip.status === "queued" || clip.status === "running" ? "processing" : clip.status;
-  const filteredClips = useMemo(
-    () => clips.filter((clip) => statusFilter === "all" || reviewState(clip) === statusFilter),
-    [clips, statusFilter],
+  const scopedClips = useMemo(
+    () => clips.filter((clip) => (isAutoMode ? isAutoClip(clip) : !isAutoClip(clip))),
+    [clips, isAutoMode],
   );
+  const availableCameras = useMemo(() => {
+    const cams = new Set<string>();
+    for (const clip of scopedClips) {
+      const cam = extractCameraId(clip.name);
+      if (cam) cams.add(cam);
+    }
+    return [...cams].sort((a, b) => cameraCollator.compare(a, b));
+  }, [scopedClips]);
+  const queueableIds = scopedClips.filter((clip) => clip.status === "unsegmented" || clip.status === "failed").map((clip) => clip.id);
+  const reviewState = (clip: BoxClip) => clip.status === "complete" ? clip.review_state ?? "need_label" : clip.status === "queued" || clip.status === "running" ? "processing" : clip.status;
+  const filteredClips = useMemo(() => {
+    const query = clipSearch.trim().toLowerCase();
+    return scopedClips.filter((clip) => {
+      if (statusFilter !== "all" && reviewState(clip) !== statusFilter) return false;
+      if (isAutoMode && cameraFilter !== "all" && extractCameraId(clip.name) !== cameraFilter) return false;
+      if (isAutoMode && query && !clip.name.toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }, [cameraFilter, clipSearch, isAutoMode, scopedClips, statusFilter]);
+  const autoCounts = useMemo(() => {
+    let complete = 0;
+    let needLabel = 0;
+    let closed = 0;
+    for (const clip of scopedClips) {
+      const state = reviewState(clip);
+      if (state === "complete") complete++;
+      else if (state === "closed_without_export") closed++;
+      else if (state === "need_label") needLabel++;
+    }
+    return { complete, needLabel, closed };
+  }, [scopedClips]);
   const runBatch = async (ids: string[]) => {
     if (!ids.length || batchProgress) return;
     setBatchProgress({ done: 0, total: ids.length }); setError("");
@@ -296,6 +341,36 @@ export default function BoxReview({
     const next = { ...(current?.settings ?? settings), [key]: value };
     persistDraft(detail.clip.id, { revision: current?.revision ?? detail.revision, tracks: current?.tracks ?? toTrackChoices(tracks), settings: next });
     setSettings(next);
+  };
+  const highConfidenceFillableCount = useMemo(() => {
+    if (ocr.result?.stale) return 0;
+    let count = 0;
+    for (const track of tracks) {
+      if (track.plate_text.trim()) continue;
+      const suggestion = suggestionsById.get(track.id);
+      if (suggestion?.text?.trim() && suggestion.confidence >= AUTO_ACCEPT_MIN_CONFIDENCE) count++;
+    }
+    return count;
+  }, [ocr.result?.stale, suggestionsById, tracks]);
+  const acceptHighConfidenceOcr = () => {
+    if (!detail || draftConflict || invalidDraft || finalizing || jobIsActive || ocr.result?.stale) return;
+    const current = liveDrafts.current[detail.clip.id];
+    const choiceMap = current ? new Map(current.tracks.map((choice) => [choice.id, choice])) : null;
+    let filled = 0;
+    const next = tracks.map((track) => {
+      const base = choiceMap?.get(track.id) ? { ...track, ...choiceMap.get(track.id) } : track;
+      if (base.plate_text.trim()) return base;
+      const suggestion = suggestionsById.get(track.id);
+      if (suggestion?.text?.trim() && suggestion.confidence >= AUTO_ACCEPT_MIN_CONFIDENCE) {
+        filled++;
+        return { ...base, plate_text: suggestion.text.trim(), selected: true };
+      }
+      return base;
+    });
+    if (!filled) return;
+    persistDraft(detail.clip.id, { revision: current?.revision ?? detail.revision, tracks: toTrackChoices(next), settings: current?.settings ?? settings });
+    setTracks(next);
+    setReviewMessage(`Filled ${filled} high-confidence OCR suggestion${filled === 1 ? "" : "s"}. Review before clicking Done.`);
   };
 
   useEffect(() => {
@@ -516,8 +591,8 @@ export default function BoxReview({
     catch (reason) { setError(reason instanceof Error ? reason.message : "Segmentation could not start"); }
   };
 
-  const markDone = useCallback(async () => {
-    if (!detail || draftConflict || invalidDraft || saving || finalizing || detail.clip.review_state === "closed_without_export") return;
+  const markDone = useCallback(async (): Promise<boolean> => {
+    if (!detail || draftConflict || invalidDraft || saving || finalizing || detail.clip.review_state === "closed_without_export") return false;
     const clipId = detail.clip.id;
     setSaving(true); setFinalizing(true); setError(""); setDoneMessage("");
     try {
@@ -537,9 +612,11 @@ export default function BoxReview({
         delete liveDrafts.current[clipId];
       }
       await refreshClips();
+      return true;
     } catch (reason) {
       if (activeClip.current === clipId) { setError(reason instanceof Error ? reason.message : "Could not finish this clip"); await loadDetail(clipId, true); }
       await refreshClips();
+      return false;
     }
     finally { setSaving(false); setFinalizing(false); }
   }, [detail, draftConflict, finalizing, invalidDraft, loadDetail, refreshClips, saving, settings, tracks]);
@@ -612,6 +689,21 @@ export default function BoxReview({
       selectClip(target);
     }
   }, [detail, filteredClips, selectClip]);
+
+  const markDoneAndNext = useCallback(async () => {
+    if (!detail) return;
+    const nextCandidate = (() => {
+      const currentIndex = filteredClips.findIndex((clip) => clip.id === detail.clip.id);
+      if (currentIndex === -1) return filteredClips.find((clip) => clip.id !== detail.clip.id) ?? null;
+      for (let offset = 1; offset < filteredClips.length; offset++) {
+        const candidate = filteredClips[(currentIndex + offset) % filteredClips.length];
+        if (candidate.id !== detail.clip.id) return candidate;
+      }
+      return null;
+    })();
+    const ok = await markDone();
+    if (ok && nextCandidate) selectClip(nextCandidate);
+  }, [detail, filteredClips, markDone, selectClip]);
 
   const togglePlay = useCallback(() => {
     if (framePreview || videoFailed) { setPlaying((value) => !value); return; }
@@ -742,7 +834,7 @@ export default function BoxReview({
   }, [detail, framePreview, frameUrl, videoFailed]);
 
   return <main className={`box-review ${detail ? "has-detail" : ""}`}>
-    {!detail && <header className="box-header"><div className="box-brand"><span className="box-mark">BX</span><div><p className="eyebrow">PLATE REVIEW / DATASET</p><h1>Plate boxes</h1></div></div><div className="box-header-actions"><button className="secondary-button" onClick={onBack}>← Clip review</button><button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻ Refresh</button></div></header>}
+    {!detail && <header className="box-header"><div className="box-brand"><span className={`box-mark ${isAutoMode ? "auto-mark" : ""}`}>{isAutoMode ? "AU" : "BX"}</span><div><p className="eyebrow">{isAutoMode ? "AUTO-LABELED QUEUE" : "PLATE REVIEW / DATASET"}</p><h1>{isAutoMode ? "Auto review" : "Plate boxes"}</h1></div></div><div className="box-header-actions"><button className="secondary-button" onClick={onBack}>← Clip review</button><button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻ Refresh</button></div></header>}
     {error && <div className="box-error" role="status">{error}</div>}
     {draftWarning && <div className="box-error" role="alert">{draftWarning}</div>}
     {draftConflict && detail && <div className="box-error" role="alert">A browser draft is from a different review revision. It is retained here; editing is paused to protect it.
@@ -765,13 +857,13 @@ export default function BoxReview({
         else setDraftWarning("The browser draft could not be removed.");
       }
     }}>Discard unreadable draft</button></div>}
-    {!detail ? <section className="box-library"><nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>{libraryView === "ocr" ? <OcrQueue clips={clips} models={ocrModels} onOpenClip={selectClip} /> : <><div className="box-library-heading"><div><p className="eyebrow">PLATE DATASET</p><h2>Plate clips</h2><p>Filter by review and segmentation status. Complete means a reviewer clicked Done.</p></div><span className="box-count">{filteredClips.length} of {clips.length} clips</span></div>
-      <div className="box-library-controls"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="complete">Complete</option><option value="need_label">Need label</option><option value="closed_without_export">Closed without export</option><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></select></label><div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div></div>
+    {!detail ? <section className="box-library">{!isAutoMode && <nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>}{!isAutoMode && libraryView === "ocr" ? <OcrQueue clips={scopedClips} models={ocrModels} onOpenClip={selectClip} /> : <><div className="box-library-heading"><div><p className="eyebrow">{isAutoMode ? "DISTILLED AUTO-LABELER" : "PLATE DATASET"}</p><h2>{isAutoMode ? "Auto-labeled clips" : "Plate clips"}</h2><p>{isAutoMode ? "Pre-cut clips with detector boxes and PP-OCRv6 suggestions. Verify or fix each plate, then click Done." : "Filter by review and segmentation status. Complete means a reviewer clicked Done."}</p></div><span className="box-count">{isAutoMode ? `${autoCounts.complete} done · ${autoCounts.needLabel} to review · ${filteredClips.length} shown` : `${filteredClips.length} of ${scopedClips.length} clips`}</span></div>
+      <div className="box-library-controls"><div className="clip-filter-group"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="need_label">Need label</option><option value="complete">Complete</option><option value="closed_without_export">Closed without export</option>{!isAutoMode && <><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></>}</select></label>{isAutoMode && <><label className="clip-filter"><span>Camera</span><select aria-label="Filter auto clips by camera" value={cameraFilter} onChange={(event) => setCameraFilter(event.target.value)}><option value="all">All cameras ({availableCameras.length})</option>{availableCameras.map((cam) => <option key={cam} value={cam}>{cam}</option>)}</select></label><input className="auto-search-input" aria-label="Search auto clips" placeholder="Search clip name…" value={clipSearch} onChange={(event) => setClipSearch(event.target.value)} /></>}</div>{!isAutoMode && <div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div>}</div>
       {batchProgress && <div className="batch-progress" role="status"><span>Adding clips to segmentation queue one at a time</span><strong>{batchProgress.done} / {batchProgress.total}</strong><i style={{ width: `${batchProgress.done / batchProgress.total * 100}%` }} /></div>}
       {loading && <p className="box-loading">Loading clip…</p>}
       {(() => {
         const labels = { complete: "Complete", closed_without_export: "Closed without export", need_label: "Need label", failed: "Failed", unsegmented: "Unsegmented", processing: "Processing" } as const;
-        return filteredClips.length ? <div className="clip-grid">{filteredClips.map((clip) => { const displayState = reviewState(clip); const displayLabel = labels[displayState as keyof typeof labels] ?? displayState; return <article className="clip-card-wrap" key={clip.id}>{(clip.status === "unsegmented" || clip.status === "failed") && <input className="clip-select" type="checkbox" aria-label={`Select ${clip.name} for segmentation`} checked={selectedClipIds.has(clip.id)} disabled={!!batchProgress} onChange={() => toggleClipSelection(clip.id)} />}<button className="clip-card" onClick={() => selectClip(clip)}><span className={`clip-status ${displayState}`}>{displayLabel}</span><strong>{clip.name}</strong><span>{clock(clip.duration_ms)} <i>·</i> {size(clip.bytes)}</span>{clip.status === "running" || clip.status === "queued" ? <span className="clip-progress"><i style={{ width: `${Math.round(clip.progress * 100)}%` }} /></span> : null}{clip.error && <span className="clip-error">{clip.error}</span>}</button></article>;})}</div> : !loading && <div className="box-empty"><span>▧</span><h3>{statusFilter === "all" ? "No clips available" : `No ${statusFilter === "need_label" ? "clips need labeling" : statusFilter === "unsegmented" ? "unsegmented clips" : `${statusFilter} clips`}`}</h3><p>Choose another status filter to see clips in a different state.</p></div>;
+        return filteredClips.length ? <div className="clip-grid">{filteredClips.map((clip) => { const displayState = reviewState(clip); const displayLabel = labels[displayState as keyof typeof labels] ?? displayState; return <article className="clip-card-wrap" key={clip.id}>{!isAutoMode && (clip.status === "unsegmented" || clip.status === "failed") && <input className="clip-select" type="checkbox" aria-label={`Select ${clip.name} for segmentation`} checked={selectedClipIds.has(clip.id)} disabled={!!batchProgress} onChange={() => toggleClipSelection(clip.id)} />}<button className="clip-card" onClick={() => selectClip(clip)}><span className={`clip-status ${displayState}`}>{displayLabel}</span><strong>{clip.name}</strong><span>{clock(clip.duration_ms)} <i>·</i> {size(clip.bytes)}</span>{clip.status === "running" || clip.status === "queued" ? <span className="clip-progress"><i style={{ width: `${Math.round(clip.progress * 100)}%` }} /></span> : null}{clip.error && <span className="clip-error">{clip.error}</span>}</button></article>;})}</div> : !loading && <div className="box-empty"><span>▧</span><h3>{scopedClips.length === 0 ? (isAutoMode ? "No auto-labeled clips ingested yet" : "No clips available") : statusFilter === "all" ? "No matching clips" : `No ${statusFilter === "need_label" ? "clips need labeling" : statusFilter === "unsegmented" ? "unsegmented clips" : `${statusFilter} clips`}`}</h3><p>{scopedClips.length === 0 && isAutoMode ? "Auto-labeled bundles will appear here as soon as they are ingested from the batch pipeline." : "Choose another filter to see clips in a different state."}</p></div>;
       })()}
       </>}
     </section> : <>
@@ -783,7 +875,7 @@ export default function BoxReview({
         {(framePreview || videoFailed) && !showDecodedFrame && <div className="box-frame-loading" role="status">{frameLoading ? "Loading decoded source frame…" : "Decoded source frame unavailable"}</div>}
         {showBoxes && <svg className="box-overlay" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} viewBox={`0 0 ${detail.meta.width} ${detail.meta.height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Detected plate boxes">{detail.tracks.map((track) => { const detection = activeDetection(filteredDetectionsById.get(track.id) ?? []); if (!detection) return null; const active = selectedTrack === track.id; return <g key={track.id} data-track-id={track.id} onClick={() => { if (!didPan.current) focusTrackInput(track.id); }} className={active ? "box-active" : ""}><rect x={detection.x_min} y={detection.y_min} width={detection.x_max - detection.x_min} height={detection.y_max - detection.y_min} /><text x={detection.x_min} y={Math.max(16, detection.y_min - 7)}>{track.id} · {(detection.confidence * 100).toFixed(0)}%</text></g>; })}</svg>}
       </div><div className="box-shortcuts-hint"><kbd>Space</kbd> Play · <kbd>←/→</kbd> Frame · <kbd>J/L</kbd> Speed · <kbd>↑/↓</kbd> Track · <kbd>Enter</kbd> Label · <kbd>X</kbd> Include · <kbd>G</kbd> Jump · <kbd>B</kbd> Boxes · <kbd>F</kbd> Frame · <kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Done · <kbd>N/P</kbd> Clip</div><div className="box-transport"><button aria-label={playing ? "Pause clip" : "Play clip"} onClick={togglePlay}>{playing ? "Ⅱ" : "▶"}</button><input aria-label="Clip timeline" type="range" min="0" max={duration || 1} step="1" value={Math.min(currentMs, duration)} onChange={(event) => seekToMs(Number(event.target.value))} /><span>{clock(currentMs)}</span>{!framePreview && !videoFailed ? <button type="button" className="preview-toggle" aria-label="Playback speed" title="Cycle playback speed (J / L)" onClick={() => { const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]); changePlaybackRate(PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length]); }}>{playbackRate}×</button> : <select className="fps-select" aria-label="Frame preview FPS" value={previewFps} onChange={(event) => setPreviewFps(Number(event.target.value))}>{PREVIEW_FPS_OPTIONS.map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}</select>}<button className="preview-toggle" onClick={toggleFramePreview}>{framePreview ? "Video" : "Frame preview"}</button><button className="preview-toggle" aria-pressed={showBoxes} onClick={() => setShowBoxes((shown) => !shown)}>{showBoxes ? "Hide boxes" : "Show boxes"}</button></div></section>
-      <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions"><button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); if (returnToCandidates && candidateReturn.current) { if (candidateReturn.current.trackId) setSelectedTrack(candidateReturn.current.trackId); setCandidatePage(candidateReturn.current.page); pendingRestoreReturn.current = true; } setTracksExpanded(true); }}>{returnToCandidates ? "Return to candidate review" : "Review plate candidates"}</button></div></div>{!tracksExpanded && (tracks.length ? <>{totalCandidatePages > 1 && <nav className="candidate-pagination sidebar-pagination" aria-label="Candidate pages"><button type="button" className="secondary-button" disabled={safeCandidatePage === 0} onClick={() => changeCandidatePage(safeCandidatePage - 1)}>Prev</button><span>Page {safeCandidatePage + 1} / {totalCandidatePages} ({candidatePageStart + 1}–{Math.min(tracks.length, candidatePageStart + pagedTracks.length)} of {tracks.length})</span><button type="button" className="secondary-button" disabled={safeCandidatePage >= totalCandidatePages - 1} onClick={() => changeCandidatePage(safeCandidatePage + 1)}>Next</button></nav>}<div className="track-list">{pagedTracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if (!keybindings) return; if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestionsById.get(track.id)} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{filteredDetectionsById.get(track.id)?.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div></> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
+      <aside className="box-sidebar"><ModelSelector settings={ocrModels.settings} model={ocrModels.model} setModel={ocrModels.setModel} />{ocrModels.error && <span role="alert">{ocrModels.error}</span>}<OcrStatus result={ocr.result} error={ocr.error} onQueue={() => void ocr.queue()} /><section id="plate-candidates" className="box-panel box-tracks-panel" aria-label="Plate candidates"><div className="box-panel-title"><div><p className="eyebrow">TRACK REVIEW</p><h3>Plate candidates <span>{tracks.length}</span></h3></div><div className="box-tracks-actions">{highConfidenceFillableCount > 0 && <button className="secondary-button" type="button" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onClick={acceptHighConfidenceOcr}>Accept ≥85% OCR ({highConfidenceFillableCount})</button>}<button className="secondary-button" type="button" onClick={() => { videoRef.current?.pause(); if (returnToCandidates && candidateReturn.current) { if (candidateReturn.current.trackId) setSelectedTrack(candidateReturn.current.trackId); setCandidatePage(candidateReturn.current.page); pendingRestoreReturn.current = true; } setTracksExpanded(true); }}>{returnToCandidates ? "Return to candidate review" : "Review plate candidates"}</button></div></div>{!tracksExpanded && (tracks.length ? <>{totalCandidatePages > 1 && <nav className="candidate-pagination sidebar-pagination" aria-label="Candidate pages"><button type="button" className="secondary-button" disabled={safeCandidatePage === 0} onClick={() => changeCandidatePage(safeCandidatePage - 1)}>Prev</button><span>Page {safeCandidatePage + 1} / {totalCandidatePages} ({candidatePageStart + 1}–{Math.min(tracks.length, candidatePageStart + pagedTracks.length)} of {tracks.length})</span><button type="button" className="secondary-button" disabled={safeCandidatePage >= totalCandidatePages - 1} onClick={() => changeCandidatePage(safeCandidatePage + 1)}>Next</button></nav>}<div className="track-list">{pagedTracks.map((track) => <div ref={(el) => { trackRowRefs.current[track.id] = el; }} className={`track-row ${selectedTrack === track.id ? "focused" : ""}`} key={track.id} onClick={() => focusTrackInput(track.id)}><label className="track-toggle" onClick={(event) => event.stopPropagation()}><input type="checkbox" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} checked={track.selected} onChange={(event) => updateTrack(track.id, { selected: event.target.checked })} aria-label={`Include box ${track.id}`} /><span>{track.id}</span></label><input ref={(el) => { trackInputRefs.current[track.id] = el; }} className="plate-entry" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} aria-label={`Plate text for box ${track.id}`} placeholder="Enter plate text" value={track.plate_text} onFocus={() => setSelectedTrack(track.id)} onChange={(event) => { const value = event.target.value; const hasText = value.trim().length > 0; updateTrack(track.id, { plate_text: value, selected: hasText }); }} onBlur={() => { if (track.plate_text.trim().length > 0 && !track.selected) updateTrack(track.id, { selected: true }); }} onKeyDown={(event) => { if (!keybindings) return; if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!saving && !jobIsActive) void save(); return; } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); if (!saving && !jobIsActive && detail.clip.status === "complete") void markDone(); return; } if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.currentTarget.blur(); return; } if (event.key === "ArrowDown") { event.preventDefault(); cycleTrack(1, true); return; } if (event.key === "ArrowUp") { event.preventDefault(); cycleTrack(-1, true); } }} /><OcrTrack clipId={detail.clip.id} width={detail.meta.width} height={detail.meta.height} suggestion={suggestionsById.get(track.id)} stale={ocr.result?.stale ?? false} disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onAccept={(text) => updateTrack(track.id, { plate_text: text, selected: true })} onUnreadable={() => updateTrack(track.id, { plate_text: "", selected: false })} /><div className="track-meta"><small>{filteredDetectionsById.get(track.id)?.length ?? 0} frames after filtering</small><button type="button" className="track-jump" title="Jump to track frame (G)" onClick={(event) => { event.stopPropagation(); setSelectedTrack(track.id); seekToTrack(track.id); }}>Jump</button></div></div>)}</div></> : <p className="box-hint">No tracks yet. Run segmentation to find plate candidates.</p>)}</section>
         <section className="box-panel box-settings">
           <details className="box-settings-details" open>
             <summary className="box-panel-title"><div><p className="eyebrow">REVIEW FILTERS</p><h3>Box filtering</h3></div><span className="box-small-note">Toggle</span></summary>
@@ -799,13 +891,13 @@ export default function BoxReview({
             </div>
           </details>
         </section>
-        <div className="box-actions"><button className="secondary-button" onClick={() => void save()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing}>{saving ? "Saving…" : "Save review"}</button><button className="primary-button" onClick={() => void segment()} disabled={jobIsActive || detail.clip.status === "complete"}>{jobIsActive ? "Segmentation running" : detail.clip.status === "complete" ? "Segmentation complete" : "Segment plates"}</button>{detail.clip.review_state === "closed_without_export" && <button className="secondary-button" onClick={() => void reopenReview()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing}>Reopen review</button>}<button className="secondary-button" onClick={() => void closeReview()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete"}>Close review without export</button><button className="export-dataset" onClick={() => void markDone()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export"}>{saving ? "Saving…" : detail.clip.review_state === "complete" ? "Done · overwrite saved version" : "Done"}</button><button className="secondary-button next-clip-action" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next clip <kbd>N</kbd></button>{!tracksExpanded && doneMessage && <p className="done-message" role="status">{doneMessage}</p>}</div>
+        <div className="box-actions"><button className="secondary-button" onClick={() => void save()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing}>{saving ? "Saving…" : "Save review"}</button>{!isAutoMode && <button className="primary-button" onClick={() => void segment()} disabled={jobIsActive || detail.clip.status === "complete"}>{jobIsActive ? "Segmentation running" : detail.clip.status === "complete" ? "Segmentation complete" : "Segment plates"}</button>}{detail.clip.review_state === "closed_without_export" && <button className="secondary-button" onClick={() => void reopenReview()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing}>Reopen review</button>}<button className="secondary-button" onClick={() => void closeReview()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete"}>Close review without export</button><button className="export-dataset" onClick={() => void markDone()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export"}>{saving ? "Saving…" : detail.clip.review_state === "complete" ? "Done · overwrite saved version" : "Done"}</button>{isAutoMode && <button className="export-dataset" onClick={() => void markDoneAndNext()} disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export" || filteredClips.length <= 1}>{saving ? "Saving…" : "Done & Next"}</button>}<button className="secondary-button next-clip-action" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next clip <kbd>N</kbd></button>{!tracksExpanded && doneMessage && <p className="done-message" role="status">{doneMessage}</p>}</div>
       </aside></div>
       </div>
       {tracksExpanded && <section ref={candidateScreenRef} className="candidate-review-screen" aria-label="Plate candidate review">
         <header className="candidate-review-header">
           <div><p className="eyebrow">PLATE REVIEW</p><h2>Review plate candidates</h2><p>{detail.clip.name} · {tracks.filter((track) => track.plate_text.trim()).length} of {tracks.length} candidates have text</p></div>
-          <div className="candidate-review-toolbar"><button type="button" className="secondary-button" onClick={() => closeCandidateScreen()}>← Back to clip editor</button><button type="button" className="primary-button" disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing} onClick={() => void save()}>{saving ? "Saving…" : "Save review"}</button><button type="button" className="export-dataset" disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export"} onClick={() => void markDone()}>{saving ? "Saving…" : detail.clip.review_state === "complete" ? "Done · overwrite saved version" : "Done"}</button></div>
+          <div className="candidate-review-toolbar"><button type="button" className="secondary-button" onClick={() => closeCandidateScreen()}>← Back to clip editor</button>{highConfidenceFillableCount > 0 && <button type="button" className="secondary-button" disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing} onClick={acceptHighConfidenceOcr}>Accept ≥85% OCR ({highConfidenceFillableCount})</button>}<button type="button" className="primary-button" disabled={saving || jobIsActive || !!draftConflict || invalidDraft || finalizing} onClick={() => void save()}>{saving ? "Saving…" : "Save review"}</button><button type="button" className="export-dataset" disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export"} onClick={() => void markDone()}>{saving ? "Saving…" : detail.clip.review_state === "complete" ? "Done · overwrite saved version" : "Done"}</button>{isAutoMode && <button type="button" className="export-dataset" disabled={saving || jobIsActive || !!draftConflict || invalidDraft || detail.clip.status !== "complete" || detail.clip.review_state === "closed_without_export" || filteredClips.length <= 1} onClick={() => void markDoneAndNext()}>{saving ? "Saving…" : "Done & Next"}</button>}</div>
         </header>
         {reviewMessage && <p className="candidate-review-intro" role="status">{reviewMessage}</p>}
         {doneMessage && <p className="done-message" role="status">{doneMessage}</p>}

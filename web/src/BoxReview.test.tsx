@@ -916,4 +916,63 @@ describe("Plate boxes", () => {
     await user.clear(input2);
     expect(checkbox2).not.toBeChecked();
   });
+
+  it("filters auto clips by camera and fills only empty high-confidence OCR suggestions", async () => {
+    const manualClip = { ...clip, id: "manual-1", export_job_id: "export-1", name: "camera-91_manual.mp4", review_state: "need_label" as const };
+    const autoClip1 = { ...clip, id: "auto-1", export_job_id: "autolabel-student-v1", name: "camera-439_clip_1.mp4", review_state: "need_label" as const };
+    const autoClip2 = { ...clip, id: "auto-2", export_job_id: "autolabel-student-v1", name: "camera-152_clip_2.mp4", review_state: "need_label" as const };
+    const autoClipDone = { ...clip, id: "auto-3", export_job_id: "autolabel-student-v1", name: "camera-439_clip_done.mp4", review_state: "complete" as const };
+    const autoDetail = {
+      ...detail,
+      clip: autoClip1,
+      tracks: [
+        { ...detail.tracks[0], id: "box-01", selected: false, plate_text: "" },
+        { ...detail.tracks[0], id: "box-02", selected: false, plate_text: "" },
+        { ...detail.tracks[0], id: "box-03", selected: true, plate_text: "MANUAL1" },
+      ],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([manualClip, autoClip1, autoClip2, autoClipDone]);
+      if (path === "/api/boxes/ocr/models") return response({ models: [{ id: "pp-ocrv6-medium", label: "PP-OCRv6 Medium" }], default_model: "pp-ocrv6-medium" });
+      if (path.includes("/ocr?")) {
+        return response({
+          job: { id: "ocr-1", status: "complete", phase: "complete", progress: 1, completed: 3, total: 3, elapsed_seconds: 1, eta_seconds: 0, error: null },
+          stale: false,
+          suggestions: [
+            { id: "box-01", text: "B9121KAC", confidence: 0.96, crops: [] },
+            { id: "box-02", text: "AB1234", confidence: 0.62, crops: [] },
+            { id: "box-03", text: "SHOULDNOTOVERWRITE", confidence: 0.99, crops: [] },
+          ],
+        });
+      }
+      return response(autoDetail);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<BoxReview mode="auto" onBack={() => undefined} />);
+
+    // Defaults to Need label and only shows autolabel-* clips
+    expect(await screen.findByRole("button", { name: /camera-439_clip_1\.mp4/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /camera-152_clip_2\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-91_manual\.mp4/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-439_clip_done\.mp4/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Select pending \/ failed/ })).not.toBeInTheDocument();
+
+    // Camera filter narrows to camera-439
+    await user.selectOptions(screen.getByLabelText("Filter auto clips by camera"), "camera-439");
+    expect(screen.getByRole("button", { name: /camera-439_clip_1\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-152_clip_2\.mp4/ })).not.toBeInTheDocument();
+
+    // Open clip and click Accept >=85% OCR
+    await user.click(screen.getByRole("button", { name: /camera-439_clip_1\.mp4/ }));
+    const bulkBtn = await screen.findByRole("button", { name: "Accept ≥85% OCR (1)" });
+    await user.click(bulkBtn);
+
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-01" })).toHaveValue("B9121KAC");
+    expect(screen.getByRole("checkbox", { name: "Include box box-01" })).toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-02" })).toHaveValue("");
+    expect(screen.getByRole("checkbox", { name: "Include box box-02" })).not.toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Plate text for box box-03" })).toHaveValue("MANUAL1");
+  });
 });
