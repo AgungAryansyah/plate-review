@@ -1015,4 +1015,27 @@ describe("Plate boxes", () => {
     expect(card).toHaveTextContent("Unreadable");
     expect(screen.queryByRole("button", { name: /camera-152_clip_2\.mp4/ })).not.toBeInTheDocument();
   });
+
+  it("renders the camera distribution dashboard across manual and auto clips and filters on click", async () => {
+    const c1 = { ...clip, id: "m-327", export_job_id: "export-1", name: "camera-327_manual.mp4", review_state: "complete" as const };
+    const c2 = { ...clip, id: "a-152-1", export_job_id: "autolabel-student-v1", name: "camera-152_auto_1.mp4", review_state: "need_label" as const };
+    const c3 = { ...clip, id: "a-439-1", export_job_id: "autolabel-student-v1", name: "camera-439_auto_1.mp4", review_state: "need_label" as const };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/boxes/clips") return response([c1, c2, c3]);
+      return response(detail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview mode="auto" onBack={() => undefined} />);
+
+    const dash = await screen.findByRole("region", { name: "Camera distribution dashboard" });
+    expect(within(dash).getByText(/3 cameras · 3 clips/)).toBeInTheDocument();
+    expect(within(dash).getByRole("button", { name: /camera-327/ })).toBeInTheDocument();
+    expect(within(dash).getByRole("button", { name: /camera-152/ })).toBeInTheDocument();
+    expect(within(dash).getByRole("button", { name: /camera-439/ })).toBeInTheDocument();
+
+    // Clicking camera-439 filters Auto review clips down to camera-439 only
+    await user.click(within(dash).getByRole("button", { name: /camera-439/ }));
+    expect(screen.getByRole("button", { name: /camera-439_auto_1\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-152_auto_1\.mp4/ })).not.toBeInTheDocument();
+  });
 });

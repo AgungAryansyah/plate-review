@@ -83,6 +83,8 @@ export default function BoxReview({
   const [statusFilter, setStatusFilter] = useState<"all" | "complete" | "closed_without_export" | "need_label" | "failed" | "unsegmented" | "processing">(isAutoMode ? "need_label" : "all");
   const [cameraFilter, setCameraFilter] = useState<string>("all");
   const [clipSearch, setClipSearch] = useState("");
+  const [dashboardOpen, setDashboardOpen] = useState(isAutoMode);
+  const [dashboardScope, setDashboardScope] = useState<"all" | "tab">("all");
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(new Set());
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [detail, setDetail] = useState<BoxClipDetail | null>(null);
@@ -154,11 +156,44 @@ export default function BoxReview({
     const query = clipSearch.trim().toLowerCase();
     return scopedClips.filter((clip) => {
       if (statusFilter !== "all" && reviewState(clip) !== statusFilter) return false;
-      if (isAutoMode && cameraFilter !== "all" && extractCameraId(clip.name) !== cameraFilter) return false;
+      if (cameraFilter !== "all" && extractCameraId(clip.name) !== cameraFilter) return false;
       if (isAutoMode && query && !clip.name.toLowerCase().includes(query)) return false;
       return true;
     });
   }, [cameraFilter, clipSearch, isAutoMode, scopedClips, statusFilter]);
+  const cameraDistribution = useMemo(() => {
+    const source = dashboardScope === "all" ? clips : scopedClips;
+    const byCam = new Map<string, { camera: string; total: number; complete: number; unreadable: number; needLabel: number; other: number; manual: number; auto: number }>();
+    for (const clip of source) {
+      const cam = extractCameraId(clip.name) ?? "other";
+      let entry = byCam.get(cam);
+      if (!entry) {
+        entry = { camera: cam, total: 0, complete: 0, unreadable: 0, needLabel: 0, other: 0, manual: 0, auto: 0 };
+        byCam.set(cam, entry);
+      }
+      entry.total++;
+      if (isAutoClip(clip)) entry.auto++; else entry.manual++;
+      const st = reviewState(clip);
+      if (st === "complete") entry.complete++;
+      else if (st === "closed_without_export") entry.unreadable++;
+      else if (st === "need_label") entry.needLabel++;
+      else entry.other++;
+    }
+    const rows = [...byCam.values()].sort((a, b) => cameraCollator.compare(a.camera, b.camera));
+    const maxTotal = rows.reduce((m, r) => Math.max(m, r.total), 1);
+    const totals = rows.reduce(
+      (acc, r) => ({
+        total: acc.total + r.total,
+        complete: acc.complete + r.complete,
+        unreadable: acc.unreadable + r.unreadable,
+        needLabel: acc.needLabel + r.needLabel,
+        manual: acc.manual + r.manual,
+        auto: acc.auto + r.auto,
+      }),
+      { total: 0, complete: 0, unreadable: 0, needLabel: 0, manual: 0, auto: 0 },
+    );
+    return { rows, maxTotal, totals };
+  }, [clips, dashboardScope, scopedClips]);
   const autoCounts = useMemo(() => {
     let complete = 0;
     let needLabel = 0;
@@ -870,8 +905,49 @@ export default function BoxReview({
         else setDraftWarning("The browser draft could not be removed.");
       }
     }}>Discard unreadable draft</button></div>}
-    {!detail ? <section className="box-library">{!isAutoMode && <nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>}{!isAutoMode && libraryView === "ocr" ? <OcrQueue clips={scopedClips} models={ocrModels} onOpenClip={selectClip} /> : <><div className="box-library-heading"><div><p className="eyebrow">{isAutoMode ? "DISTILLED AUTO-LABELER" : "PLATE DATASET"}</p><h2>{isAutoMode ? "Auto-labeled clips" : "Plate clips"}</h2><p>{isAutoMode ? "Pre-cut clips with detector boxes and PP-OCRv6 suggestions. Verify or fix each plate, then click Done (or Unreadable if no plate can be read)." : "Filter by review and segmentation status. Complete means a reviewer clicked Done."}</p></div><span className="box-count">{isAutoMode ? `${autoCounts.complete} done · ${autoCounts.closed} unreadable · ${autoCounts.needLabel} to review · ${filteredClips.length} shown` : `${filteredClips.length} of ${scopedClips.length} clips`}</span></div>
-      <div className="box-library-controls"><div className="clip-filter-group"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="need_label">Need label</option><option value="complete">Complete</option><option value="closed_without_export">Unreadable</option>{!isAutoMode && <><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></>}</select></label>{isAutoMode && <><label className="clip-filter"><span>Camera</span><select aria-label="Filter auto clips by camera" value={cameraFilter} onChange={(event) => setCameraFilter(event.target.value)}><option value="all">All cameras ({availableCameras.length})</option>{availableCameras.map((cam) => <option key={cam} value={cam}>{cam}</option>)}</select></label><input className="auto-search-input" aria-label="Search auto clips" placeholder="Search clip name…" value={clipSearch} onChange={(event) => setClipSearch(event.target.value)} /></>}</div>{!isAutoMode && <div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div>}</div>
+    {!detail ? <section className="box-library">{!isAutoMode && <nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>}{!isAutoMode && libraryView === "ocr" ? <OcrQueue clips={scopedClips} models={ocrModels} onOpenClip={selectClip} /> : <><div className="box-library-heading"><div><p className="eyebrow">{isAutoMode ? "DISTILLED AUTO-LABELER" : "PLATE DATASET"}</p><h2>{isAutoMode ? "Auto-labeled clips" : "Plate clips"}</h2><p>{isAutoMode ? "Pre-cut clips with detector boxes and PP-OCRv6 suggestions. Verify or fix each plate, then click Done (or Unreadable if no plate can be read)." : "Filter by review and segmentation status. Complete means a reviewer clicked Done."}</p></div><div className="box-library-heading-right"><button type="button" className={`secondary-button dashboard-toggle-btn ${dashboardOpen ? "active" : ""}`} aria-expanded={dashboardOpen} onClick={() => setDashboardOpen((open) => !open)}>{dashboardOpen ? "Hide camera dashboard" : "Camera dashboard"}</button><span className="box-count">{isAutoMode ? `${autoCounts.complete} done · ${autoCounts.closed} unreadable · ${autoCounts.needLabel} to review · ${filteredClips.length} shown` : `${filteredClips.length} of ${scopedClips.length} clips`}</span></div></div>
+      {dashboardOpen && <section className="camera-dashboard" aria-label="Camera distribution dashboard">
+        <div className="camera-dashboard-head">
+          <div>
+            <p className="eyebrow">CAMERA DISTRIBUTION</p>
+            <h3>{cameraDistribution.rows.length} camera{cameraDistribution.rows.length === 1 ? "" : "s"} · {cameraDistribution.totals.total} clips ({cameraDistribution.totals.complete} done · {cameraDistribution.totals.unreadable} unreadable · {cameraDistribution.totals.needLabel} need label)</h3>
+          </div>
+          <div className="camera-dashboard-controls">
+            <div className="dashboard-scope-toggle" role="group" aria-label="Dashboard scope">
+              <button type="button" aria-pressed={dashboardScope === "all"} onClick={() => setDashboardScope("all")}>All ({clips.length})</button>
+              <button type="button" aria-pressed={dashboardScope === "tab"} onClick={() => setDashboardScope("tab")}>{isAutoMode ? "Auto only" : "Manual only"} ({scopedClips.length})</button>
+            </div>
+            {cameraFilter !== "all" && <button type="button" className="secondary-button" onClick={() => setCameraFilter("all")}>Clear filter ({cameraFilter})</button>}
+          </div>
+        </div>
+        {cameraDistribution.rows.length ? <>
+          <div className="camera-dist-list">
+            {cameraDistribution.rows.map((row) => {
+              const barWidthPct = Math.max(4, (row.total / cameraDistribution.maxTotal) * 100);
+              const donePct = (row.complete / row.total) * 100;
+              const unreadPct = (row.unreadable / row.total) * 100;
+              const needPct = (row.needLabel / row.total) * 100;
+              const active = cameraFilter === row.camera;
+              return <button key={row.camera} type="button" className={`camera-dist-row ${active ? "active" : ""}`} aria-pressed={active} onClick={() => setCameraFilter((cur) => cur === row.camera ? "all" : row.camera)}>
+                <span className="camera-dist-name"><strong>{row.camera}</strong>{dashboardScope === "all" && <small>{row.manual}m · {row.auto}a</small>}</span>
+                <span className="camera-dist-track"><span className="camera-dist-bar" style={{ width: `${barWidthPct}%` }}>
+                  {donePct > 0 && <i className="seg-done" style={{ width: `${donePct}%` }} />}
+                  {unreadPct > 0 && <i className="seg-unreadable" style={{ width: `${unreadPct}%` }} />}
+                  {needPct > 0 && <i className="seg-need" style={{ width: `${needPct}%` }} />}
+                </span></span>
+                <span className="camera-dist-counts"><b>{row.total}</b> <small>({row.complete} done · {row.unreadable} unr · {row.needLabel} left)</small></span>
+              </button>;
+            })}
+          </div>
+          <div className="camera-dist-legend">
+            <span><i className="seg-done" /> Complete</span>
+            <span><i className="seg-unreadable" /> Unreadable</span>
+            <span><i className="seg-need" /> Need label</span>
+            <span className="legend-tip">Click any camera to filter clips</span>
+          </div>
+        </> : <p className="camera-dist-empty">No clips available for distribution breakdown yet.</p>}
+      </section>}
+      <div className="box-library-controls"><div className="clip-filter-group"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="need_label">Need label</option><option value="complete">Complete</option><option value="closed_without_export">Unreadable</option>{!isAutoMode && <><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></>}</select></label>{availableCameras.length > 0 && <label className="clip-filter"><span>Camera</span><select aria-label={isAutoMode ? "Filter auto clips by camera" : "Filter clips by camera"} value={cameraFilter} onChange={(event) => setCameraFilter(event.target.value)}><option value="all">All cameras ({availableCameras.length})</option>{availableCameras.map((cam) => <option key={cam} value={cam}>{cam}</option>)}</select></label>}{isAutoMode && <input className="auto-search-input" aria-label="Search auto clips" placeholder="Search clip name…" value={clipSearch} onChange={(event) => setClipSearch(event.target.value)} />}</div>{!isAutoMode && <div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div>}</div>
       {batchProgress && <div className="batch-progress" role="status"><span>Adding clips to segmentation queue one at a time</span><strong>{batchProgress.done} / {batchProgress.total}</strong><i style={{ width: `${batchProgress.done / batchProgress.total * 100}%` }} /></div>}
       {loading && <p className="box-loading">Loading clip…</p>}
       {(() => {
