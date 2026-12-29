@@ -1038,4 +1038,26 @@ describe("Plate boxes", () => {
     expect(screen.getByRole("button", { name: /camera-439_auto_1\.mp4/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /camera-152_auto_1\.mp4/ })).not.toBeInTheDocument();
   });
+
+  it("filters Auto review clips by source (Student pipeline vs Codex pseudo-label)", async () => {
+    const sClip = { ...clip, id: "s-1", export_job_id: "autolabel-student-v1", name: "camera-152_student.mp4", review_state: "need_label" as const };
+    const cClip = { ...clip, id: "c-1", export_job_id: "autolabel-codex-v1", name: "camera-439_codex.mp4", review_state: "need_label" as const };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/boxes/clips") return response([sClip, cClip]);
+      return response(detail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview mode="auto" onBack={() => undefined} />);
+
+    expect(await screen.findByRole("button", { name: /camera-152_student\.mp4/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /camera-439_codex\.mp4/ })).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Filter auto clips by source"), "codex");
+    expect(screen.getByRole("button", { name: /camera-439_codex\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-152_student\.mp4/ })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Filter auto clips by source"), "student");
+    expect(screen.getByRole("button", { name: /camera-152_student\.mp4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera-439_codex\.mp4/ })).not.toBeInTheDocument();
+  });
 });

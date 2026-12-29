@@ -17,6 +17,10 @@ function isAutoClip(clip: BoxClip): boolean {
   return clip.export_job_id.startsWith("autolabel-");
 }
 
+function autoSourceOf(clip: BoxClip): "codex" | "student" {
+  return clip.export_job_id.startsWith("autolabel-codex") ? "codex" : "student";
+}
+
 function extractCameraId(name: string): string | null {
   const match = /^camera-(\d+)/i.exec(name);
   return match ? `camera-${match[1]}` : null;
@@ -81,6 +85,7 @@ export default function BoxReview({
   const [clips, setClips] = useState<BoxClip[]>([]);
   const [libraryView, setLibraryView] = useState<"clips" | "ocr">("clips");
   const [statusFilter, setStatusFilter] = useState<"all" | "complete" | "closed_without_export" | "need_label" | "failed" | "unsegmented" | "processing">(isAutoMode ? "need_label" : "all");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "student" | "codex">("all");
   const [cameraFilter, setCameraFilter] = useState<string>("all");
   const [clipSearch, setClipSearch] = useState("");
   const [dashboardOpen, setDashboardOpen] = useState(isAutoMode);
@@ -156,11 +161,21 @@ export default function BoxReview({
     const query = clipSearch.trim().toLowerCase();
     return scopedClips.filter((clip) => {
       if (statusFilter !== "all" && reviewState(clip) !== statusFilter) return false;
+      if (isAutoMode && sourceFilter !== "all" && autoSourceOf(clip) !== sourceFilter) return false;
       if (cameraFilter !== "all" && extractCameraId(clip.name) !== cameraFilter) return false;
       if (isAutoMode && query && !clip.name.toLowerCase().includes(query)) return false;
       return true;
     });
-  }, [cameraFilter, clipSearch, isAutoMode, scopedClips, statusFilter]);
+  }, [cameraFilter, clipSearch, isAutoMode, scopedClips, sourceFilter, statusFilter]);
+  const autoSourceCounts = useMemo(() => {
+    let student = 0;
+    let codex = 0;
+    for (const clip of scopedClips) {
+      if (autoSourceOf(clip) === "codex") codex++;
+      else student++;
+    }
+    return { student, codex };
+  }, [scopedClips]);
   const cameraDistribution = useMemo(() => {
     const source = dashboardScope === "all" ? clips : scopedClips;
     const byCam = new Map<string, { camera: string; total: number; complete: number; unreadable: number; needLabel: number; other: number; manual: number; auto: number }>();
@@ -947,12 +962,12 @@ export default function BoxReview({
           </div>
         </> : <p className="camera-dist-empty">No clips available for distribution breakdown yet.</p>}
       </section>}
-      <div className="box-library-controls"><div className="clip-filter-group"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="need_label">Need label</option><option value="complete">Complete</option><option value="closed_without_export">Unreadable</option>{!isAutoMode && <><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></>}</select></label>{availableCameras.length > 0 && <label className="clip-filter"><span>Camera</span><select aria-label={isAutoMode ? "Filter auto clips by camera" : "Filter clips by camera"} value={cameraFilter} onChange={(event) => setCameraFilter(event.target.value)}><option value="all">All cameras ({availableCameras.length})</option>{availableCameras.map((cam) => <option key={cam} value={cam}>{cam}</option>)}</select></label>}{isAutoMode && <input className="auto-search-input" aria-label="Search auto clips" placeholder="Search clip name…" value={clipSearch} onChange={(event) => setClipSearch(event.target.value)} />}</div>{!isAutoMode && <div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div>}</div>
+      <div className="box-library-controls"><div className="clip-filter-group"><label className="clip-filter"><span>Show</span><select aria-label="Filter clips by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">All clips</option><option value="need_label">Need label</option><option value="complete">Complete</option><option value="closed_without_export">Unreadable</option>{!isAutoMode && <><option value="failed">Failed</option><option value="unsegmented">Unsegmented</option><option value="processing">Processing (queued / running)</option></>}</select></label>{isAutoMode && <label className="clip-filter"><span>Source</span><select aria-label="Filter auto clips by source" value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value as typeof sourceFilter)}><option value="all">All sources ({scopedClips.length})</option><option value="student">Student pipeline ({autoSourceCounts.student})</option><option value="codex">Codex pseudo-label ({autoSourceCounts.codex})</option></select></label>}{availableCameras.length > 0 && <label className="clip-filter"><span>Camera</span><select aria-label={isAutoMode ? "Filter auto clips by camera" : "Filter clips by camera"} value={cameraFilter} onChange={(event) => setCameraFilter(event.target.value)}><option value="all">All cameras ({availableCameras.length})</option>{availableCameras.map((cam) => <option key={cam} value={cam}>{cam}</option>)}</select></label>}{isAutoMode && <input className="auto-search-input" aria-label="Search auto clips" placeholder="Search clip name…" value={clipSearch} onChange={(event) => setClipSearch(event.target.value)} />}</div>{!isAutoMode && <div className="box-batch-actions"><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => setSelectedClipIds(new Set(queueableIds))}>Select pending / failed</button><button className="primary-button" disabled={!selectedClipIds.size || !!batchProgress} onClick={() => void runBatch([...selectedClipIds])}>{batchProgress ? `Queueing ${batchProgress.done}/${batchProgress.total}…` : `Segment ${selectedClipIds.size} selected`}</button><button className="secondary-button" disabled={!queueableIds.length || !!batchProgress} onClick={() => void runBatch(queueableIds)}>Segment all pending / retry failed</button></div>}</div>
       {batchProgress && <div className="batch-progress" role="status"><span>Adding clips to segmentation queue one at a time</span><strong>{batchProgress.done} / {batchProgress.total}</strong><i style={{ width: `${batchProgress.done / batchProgress.total * 100}%` }} /></div>}
       {loading && <p className="box-loading">Loading clip…</p>}
       {(() => {
         const labels = { complete: "Complete", closed_without_export: "Unreadable", need_label: "Need label", failed: "Failed", unsegmented: "Unsegmented", processing: "Processing" } as const;
-        return filteredClips.length ? <div className="clip-grid">{filteredClips.map((clip) => { const displayState = reviewState(clip); const displayLabel = labels[displayState as keyof typeof labels] ?? displayState; return <article className="clip-card-wrap" key={clip.id}>{!isAutoMode && (clip.status === "unsegmented" || clip.status === "failed") && <input className="clip-select" type="checkbox" aria-label={`Select ${clip.name} for segmentation`} checked={selectedClipIds.has(clip.id)} disabled={!!batchProgress} onChange={() => toggleClipSelection(clip.id)} />}<button className="clip-card" onClick={() => selectClip(clip)}><span className={`clip-status ${displayState}`}>{displayLabel}</span><strong>{clip.name}</strong><span>{clock(clip.duration_ms)} <i>·</i> {size(clip.bytes)}</span>{clip.status === "running" || clip.status === "queued" ? <span className="clip-progress"><i style={{ width: `${Math.round(clip.progress * 100)}%` }} /></span> : null}{clip.error && <span className="clip-error">{clip.error}</span>}</button></article>;})}</div> : !loading && <div className="box-empty"><span>▧</span><h3>{scopedClips.length === 0 ? (isAutoMode ? "No auto-labeled clips ingested yet" : "No clips available") : statusFilter === "all" ? "No matching clips" : `No ${statusFilter === "need_label" ? "clips need labeling" : statusFilter === "closed_without_export" ? "unreadable clips" : statusFilter === "unsegmented" ? "unsegmented clips" : `${statusFilter} clips`}`}</h3><p>{scopedClips.length === 0 && isAutoMode ? "Auto-labeled bundles will appear here as soon as they are ingested from the batch pipeline." : "Choose another filter to see clips in a different state."}</p></div>;
+        return filteredClips.length ? <div className="clip-grid">{filteredClips.map((clip) => { const displayState = reviewState(clip); const displayLabel = labels[displayState as keyof typeof labels] ?? displayState; const autoSrc = isAutoMode ? autoSourceOf(clip) : null; return <article className="clip-card-wrap" key={clip.id}>{!isAutoMode && (clip.status === "unsegmented" || clip.status === "failed") && <input className="clip-select" type="checkbox" aria-label={`Select ${clip.name} for segmentation`} checked={selectedClipIds.has(clip.id)} disabled={!!batchProgress} onChange={() => toggleClipSelection(clip.id)} />}<button className="clip-card" onClick={() => selectClip(clip)}><span className="clip-card-badges"><span className={`clip-status ${displayState}`}>{displayLabel}</span>{autoSrc && <span className={`clip-source-badge ${autoSrc}`}>{autoSrc === "codex" ? "Codex" : "Student"}</span>}</span><strong>{clip.name}</strong><span>{clock(clip.duration_ms)} <i>·</i> {size(clip.bytes)}</span>{clip.status === "running" || clip.status === "queued" ? <span className="clip-progress"><i style={{ width: `${Math.round(clip.progress * 100)}%` }} /></span> : null}{clip.error && <span className="clip-error">{clip.error}</span>}</button></article>;})}</div> : !loading && <div className="box-empty"><span>▧</span><h3>{scopedClips.length === 0 ? (isAutoMode ? "No auto-labeled clips ingested yet" : "No clips available") : statusFilter === "all" ? "No matching clips" : `No ${statusFilter === "need_label" ? "clips need labeling" : statusFilter === "closed_without_export" ? "unreadable clips" : statusFilter === "unsegmented" ? "unsegmented clips" : `${statusFilter} clips`}`}</h3><p>{scopedClips.length === 0 && isAutoMode ? "Auto-labeled bundles will appear here as soon as they are ingested from the batch pipeline." : "Choose another filter to see clips in a different state."}</p></div>;
       })()}
       </>}
     </section> : <>

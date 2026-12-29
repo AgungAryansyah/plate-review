@@ -72,6 +72,9 @@
 .clip-status.running, .clip-status.queued { border-color: #695638; color: #e6c17e; background: #302919; }
 .clip-status.failed { border-color: #68403e; color: #ea9a94; background: #342121; }
 .clip-status.closed_without_export { border-color: #5a435c; color: #d9b4dc; background: #2c202e; }
+.clip-card-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.clip-source-badge { padding: 4px 6px; border: 1px solid #353a44; border-radius: 4px; color: #9ea5b2; background: #20242c; font: 8px var(--mono); text-transform: uppercase; }
+.clip-source-badge.codex { border-color: #594688; color: #cbb6ff; background: #261e3a; }
 .clip-progress, .box-progress { display: block; width: 100%; height: 3px; overflow: hidden; border-radius: 3px; background: #30343c; }
 .clip-progress i, .box-progress i { display: block; height: 100%; background: #68cbb6; transition: width .25s; }
 .clip-error { color: #ee9c96; font-size: 10px; }
