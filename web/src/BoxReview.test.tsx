@@ -1060,4 +1060,27 @@ describe("Plate boxes", () => {
     expect(screen.getByRole("button", { name: /camera-152_student\.mp4/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /camera-439_codex\.mp4/ })).not.toBeInTheDocument();
   });
+
+  it("isolates Nationwide review clips by region with codec/resolution/FPS badges", async () => {
+    const nw1 = { ...clip, id: "nw-1", export_job_id: "nationwide-pilot-v2", name: "nw-bandung_dago-01_hevc-1080p-25fps_20261231_0-45000.mp4", review_state: "need_label" as const };
+    const nw2 = { ...clip, id: "nw-2", export_job_id: "nationwide-pilot-v2", name: "nw-pekanbaru_cam1_h264-720p-20fps_20261231_0-45000.mp4", review_state: "need_label" as const };
+    const auto1 = { ...clip, id: "a-1", export_job_id: "autolabel-student-v1", name: "camera-437_jogja.mp4", review_state: "need_label" as const };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/boxes/clips") return response([nw1, nw2, auto1]);
+      return response(detail);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview mode="nationwide" onBack={() => undefined} />);
+
+    expect(await screen.findByRole("heading", { name: "Nationwide review" })).toBeInTheDocument();
+    const card1 = await screen.findByRole("button", { name: /nw-bandung_dago-01/ });
+    expect(card1).toHaveTextContent("HEVC · 1080p · 25fps");
+    expect(screen.getByRole("button", { name: /nw-pekanbaru_cam1/ })).toHaveTextContent("H264 · 720p · 20fps");
+    expect(screen.queryByRole("button", { name: /camera-437_jogja\.mp4/ })).not.toBeInTheDocument();
+
+    const dash = screen.getByRole("region", { name: "Region distribution dashboard" });
+    await user.click(within(dash).getByRole("button", { name: /bandung/ }));
+    expect(screen.getByRole("button", { name: /nw-bandung_dago-01/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /nw-pekanbaru_cam1/ })).not.toBeInTheDocument();
+  });
 });

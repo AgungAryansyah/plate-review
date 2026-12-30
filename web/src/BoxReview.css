@@ -7,6 +7,7 @@
 .box-brand h1 { margin: 4px 0 0; font-size: 14px; font-weight: 600; }
 .box-mark { display: grid; width: 35px; height: 35px; place-items: center; border: 1px solid #397e73; border-radius: 10px; color: #88dfcc; background: #19312f; font: 600 11px var(--mono); }
 .box-mark.auto-mark { border-color: #6b5835; color: #f0ca82; background: #2c2416; }
+.box-mark.nationwide-mark { border-color: #365e88; color: #90ccf8; background: #17273a; }
 .box-header-actions { display: flex; gap: 8px; }
 .box-error { margin: 12px 24px 0; padding: 9px 12px; border: 1px solid #633c3b; border-radius: 7px; color: #f0aaa4; background: #351f20; font-size: 11px; }
 .box-library { width: min(1150px, 100%); margin: 0 auto; padding: 32px 26px 50px; }
@@ -75,6 +76,7 @@
 .clip-card-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .clip-source-badge { padding: 4px 6px; border: 1px solid #353a44; border-radius: 4px; color: #9ea5b2; background: #20242c; font: 8px var(--mono); text-transform: uppercase; }
 .clip-source-badge.codex { border-color: #594688; color: #cbb6ff; background: #261e3a; }
+.clip-source-badge.quality { border-color: #345c7d; color: #9fd0f7; background: #172634; }
 .clip-progress, .box-progress { display: block; width: 100%; height: 3px; overflow: hidden; border-radius: 3px; background: #30343c; }
 .clip-progress i, .box-progress i { display: block; height: 100%; background: #68cbb6; transition: width .25s; }
 .clip-error { color: #ee9c96; font-size: 10px; }

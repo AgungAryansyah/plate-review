@@ -7,9 +7,10 @@ import BoxReview from "./BoxReview";
 
 type SyncState = "saved" | "saving" | "offline" | "conflict" | "local_error";
 type LibrarySort = "recent" | "camera" | "folder";
-type AppMode = "clips" | "boxes" | "auto";
+type AppMode = "clips" | "boxes" | "auto" | "nationwide";
 
 function initialAppMode(): AppMode {
+  if (window.location.hash === "#nationwide") return "nationwide";
   if (window.location.hash === "#auto") return "auto";
   if (window.location.hash === "#boxes") return "boxes";
   return "clips";
@@ -678,7 +679,7 @@ export default function App() {
   }, []);
 
   const updateUrlHash = useCallback((mode: AppMode) => {
-    const nextHash = mode === "auto" ? "#auto" : mode === "boxes" ? "#boxes" : "";
+    const nextHash = mode === "nationwide" ? "#nationwide" : mode === "auto" ? "#auto" : mode === "boxes" ? "#boxes" : "";
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
     }
@@ -690,7 +691,7 @@ export default function App() {
     updateUrlHash("clips");
   }, [updateUrlHash]);
 
-  const openDatasetMode = useCallback((target: "boxes" | "auto", resetToLibrary = false) => {
+  const openDatasetMode = useCallback((target: "boxes" | "auto" | "nationwide", resetToLibrary = false) => {
     if (appMode === "clips") {
       void (async () => {
         await flushRef.current().catch(() => undefined);
@@ -729,12 +730,13 @@ export default function App() {
   return <div className={`app-shell ${keybindings ? "" : "keys-off"}`}>
     <header className="topbar">
       <div className="topbar-left">
-        <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{appMode === "auto" ? "Auto-labeled review" : appMode === "boxes" ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
+        <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{appMode === "nationwide" ? "Nationwide multi-region review" : appMode === "auto" ? "Auto-labeled review" : appMode === "boxes" ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
         <nav className="topbar-nav" aria-label="Primary navigation">
           <button className={`nav-tab ${appMode === "clips" ? "active" : ""}`} aria-current={appMode === "clips" ? "page" : undefined} onClick={openClipReview}>Clip review</button>
           <button className={`nav-tab ${appMode === "boxes" && !boxClipName ? "active" : ""}`} aria-current={appMode === "boxes" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("boxes", true)}>Plate boxes</button>
           <button className={`nav-tab ${appMode === "auto" && !boxClipName ? "active" : ""}`} aria-current={appMode === "auto" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("auto", true)}>Auto review</button>
-          {boxMode && boxClipName && <button className="nav-tab sub-tab" onClick={() => openDatasetMode(appMode === "auto" ? "auto" : "boxes", true)} title={`Back to clip list from ${boxClipName}`}>Select clip</button>}
+          <button className={`nav-tab ${appMode === "nationwide" && !boxClipName ? "active" : ""}`} aria-current={appMode === "nationwide" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("nationwide", true)}>Nationwide review</button>
+          {boxMode && boxClipName && <button className="nav-tab sub-tab" onClick={() => openDatasetMode(appMode === "nationwide" ? "nationwide" : appMode === "auto" ? "auto" : "boxes", true)} title={`Back to clip list from ${boxClipName}`}>Select clip</button>}
         </nav>
         <div className="jobs-popover"><button className="jobs-popover-trigger" aria-expanded={jobsPopoverOpen} onClick={() => setJobsPopoverOpen((value) => !value)}>Export jobs <span className="jobs-active-pill">{activeJobCount}</span><i>{jobsPopoverOpen ? "⌃" : "⌄"}</i></button>{jobsPopoverOpen && <div className="jobs-popover-panel"><div className="jobs-popover-heading"><strong>Clip exports</strong><span>{activeJobCount} active · {jobs.length} total</span></div>{jobs.length ? jobs.map((job) => <div className="job-row" key={job.id}><div className="job-line"><span>{job.status === "complete" ? "Export complete" : job.phase}</span><b>{job.status === "complete" ? "DONE" : `${Math.round(job.progress*100)}%`}</b></div><div className="job-progress"><i style={{ width: `${job.progress*100}%` }} /></div>{job.error && <span className="job-error">{job.error}</span>}{job.items.filter((item) => item.error).map((item) => <span className="job-error" key={item.id}>{item.video_id.slice(0,8)}: {item.error}</span>)}{job.items.flatMap((item) => item.outputs).map((output) => <a className="output-link" key={`${job.id}-${output.file_name}`} href={`/api/exports/${job.id}/files/${encodeURIComponent(output.file_name)}`} download={output.file_name}>{output.file_name}<span>{humanBytes(output.bytes)}</span></a>)}{(job.status === "complete" || job.status === "failed") && <a className="manifest-link" href={`/api/exports/${job.id}/manifest`} download={`${job.id}-manifest.json`}>Download manifest</a>}{job.status === "failed" && <button className="small-button" onClick={() => void api<ExportJob>(`/api/exports/${job.id}/retry`, json("POST", {})).then((updated) => setJobs((current) => current.map((item) => item.id === updated.id ? updated : item))).catch((reason) => setError(reason.message))}>Retry failed files</button>}</div>) : <p className="jobs-popover-empty">No clip exports yet.</p>}</div>}</div>
       </div>
@@ -750,7 +752,7 @@ export default function App() {
         <button className="quiet-button" onClick={() => void logout()}>Sign out</button>
       </div>
     </header>
-    {boxMode ? <BoxReview key={appMode} mode={appMode === "auto" ? "auto" : "boxes"} keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
+    {boxMode ? <BoxReview key={appMode} mode={appMode === "nationwide" ? "nationwide" : appMode === "auto" ? "auto" : "boxes"} keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
     {error && !activeVideo && <div className="global-notice" role="status"><span>{error}</span><button aria-label="Dismiss message" onClick={() => setError("")}>×</button></div>}
     <main className={`workspace ${activeId ? "has-editor" : ""} ${libraryHidden ? "library-hidden" : ""}`}>
       <aside className="library-panel">
