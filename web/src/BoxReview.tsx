@@ -143,6 +143,10 @@ export default function BoxReview({
     try { setClips(await api<BoxClip[]>("/api/boxes/clips")); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not load clips"); }
   }, []);
 
+  const updateClipInList = useCallback((clipId: string, patch: Partial<BoxClip>) => {
+    setClips((current) => current.map((item) => (item.id === clipId ? { ...item, ...patch } : item)));
+  }, []);
+
   const scopedClips = useMemo(
     () => clips.filter((clip) => (isAutoMode ? isAutoClip(clip) : !isAutoClip(clip))),
     [clips, isAutoMode],
@@ -612,8 +616,9 @@ export default function BoxReview({
           delete liveDrafts.current[clipId];
         }
       }
+      const reviewStateValue = saved.review_state ?? "need_label";
+      updateClipInList(clipId, { review_state: reviewStateValue });
       if (activeClip.current === clipId) {
-        const reviewStateValue = saved.review_state ?? "need_label";
         setDetail((current) => current && current.clip.id === clipId ? { ...current, revision: saved.revision, clip: { ...current.clip, review_state: reviewStateValue } } : current);
         if (!hasNewerEdits) {
           const savedById = new Map(saved.tracks.map((choice) => [choice.id, choice]));
@@ -625,13 +630,13 @@ export default function BoxReview({
         }
         setDoneMessage(""); setReviewMessage(hasNewerEdits ? "Earlier changes saved. Newer edits remain in this browser." : "Review saved.");
       }
-      await refreshClips(); return !hasNewerEdits;
+      return !hasNewerEdits;
     } catch (reason) {
       if (activeClip.current === clipId) setError(reason instanceof Error ? reason.message : "Review could not be saved");
       return false;
     }
     finally { setSaving(false); }
-  }, [detail, draftConflict, finalizing, invalidDraft, refreshClips, saving, settings, tracks]);
+  }, [detail, draftConflict, finalizing, invalidDraft, saving, settings, tracks, updateClipInList]);
 
   const segment = async () => {
     if (!detail) return;
@@ -661,7 +666,7 @@ export default function BoxReview({
       } else if (cleared) {
         delete liveDrafts.current[clipId];
       }
-      await refreshClips();
+      updateClipInList(clipId, result.clip.clip);
       return true;
     } catch (reason) {
       if (activeClip.current === clipId) { setError(reason instanceof Error ? reason.message : "Could not finish this clip"); await loadDetail(clipId, true); }
@@ -669,7 +674,7 @@ export default function BoxReview({
       return false;
     }
     finally { setSaving(false); setFinalizing(false); }
-  }, [detail, draftConflict, finalizing, invalidDraft, loadDetail, refreshClips, saving, settings, tracks]);
+  }, [detail, draftConflict, finalizing, invalidDraft, loadDetail, refreshClips, saving, settings, tracks, updateClipInList]);
 
   const closeReview = useCallback(async (clearTracks = false): Promise<boolean> => {
     if (!detail || draftConflict || invalidDraft || saving || finalizing) return false;
@@ -691,14 +696,14 @@ export default function BoxReview({
       } else if (cleared) {
         delete liveDrafts.current[clipId];
       }
-      await refreshClips();
+      updateClipInList(clipId, saved.clip);
       return true;
     } catch (reason) {
       if (activeClip.current === clipId) setError(reason instanceof Error ? reason.message : "Could not mark clip unreadable");
       return false;
     }
     finally { setSaving(false); setFinalizing(false); }
-  }, [detail, draftConflict, finalizing, invalidDraft, refreshClips, saving, settings, tracks]);
+  }, [detail, draftConflict, finalizing, invalidDraft, saving, settings, tracks, updateClipInList]);
   const reopenReview = async () => {
     if (!detail || draftConflict || invalidDraft || saving || finalizing) return;
     const clipId = detail.clip.id;
@@ -718,7 +723,7 @@ export default function BoxReview({
         }
       }
       if (activeClip.current === clipId) { setDetail(saved); setDoneMessage(""); }
-      await refreshClips();
+      updateClipInList(clipId, saved.clip);
     } catch (reason) {
       if (activeClip.current === clipId) setError(reason instanceof Error ? reason.message : "Could not reopen review");
     }

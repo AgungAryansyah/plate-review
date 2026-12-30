@@ -385,16 +385,43 @@ pub async fn list(
 ) -> Result<Json<Vec<Clip>>, ApiError> {
     discover(&state).await?;
     sync_jobs(&state).await?;
-    let ids = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM box_clips ORDER BY created_at_ms DESC,name",
+    let rows = sqlx::query(
+        "SELECT c.id, c.source_video_id, c.export_job_id, c.name, c.bytes, c.duration_ms, \
+                c.reviewed_at_ms, c.closed_without_export, \
+                j.status AS job_status, j.progress AS job_progress, j.error AS job_error \
+         FROM box_clips c \
+         LEFT JOIN box_jobs j ON j.id = ( \
+             SELECT id FROM box_jobs WHERE clip_id = c.id ORDER BY created_at_ms DESC LIMIT 1 \
+         ) \
+         ORDER BY c.created_at_ms DESC, c.name",
     )
     .fetch_all(&state.pool)
     .await
     .map_err(ApiError::internal)?;
-    let mut clips = Vec::new();
-    for id in ids {
-        clips.push(clip(&state, &id).await?);
-    }
+    let clips = rows
+        .into_iter()
+        .map(|r| Clip {
+            id: r.get("id"),
+            source_video_id: r.get("source_video_id"),
+            export_job_id: r.get("export_job_id"),
+            name: r.get("name"),
+            bytes: r.get("bytes"),
+            duration_ms: r.get("duration_ms"),
+            status: r
+                .get::<Option<String>, _>("job_status")
+                .unwrap_or_else(|| "unsegmented".into()),
+            progress: r.get::<Option<f64>, _>("job_progress").unwrap_or(0.),
+            error: r.get("job_error"),
+            review_state: if r.get::<i64, _>("closed_without_export") != 0 {
+                "closed_without_export"
+            } else if r.get::<Option<i64>, _>("reviewed_at_ms").is_some() {
+                "complete"
+            } else {
+                "need_label"
+            }
+            .into(),
+        })
+        .collect();
     Ok(Json(clips))
 }
 pub async fn get(
@@ -702,7 +729,17 @@ pub async fn done(
 fn copy_file_bytes(src: &FsPath, dst: &FsPath) -> std::io::Result<u64> {
     let mut reader = std::fs::File::open(src)?;
     let mut writer = std::fs::File::create(dst)?;
-    std::io::copy(&mut reader, &mut writer)
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
 }
 
 fn safe_stem(name: &str, id: &str) -> String {
