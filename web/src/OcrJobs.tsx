@@ -4,7 +4,19 @@ import type { BoxClip } from "./box-contracts";
 import "./OcrJobs.css";
 
 export interface OcrCrop { frame: number; timestamp_ms: number; box: [number, number, number, number]; sharpness: number; text: string; confidence: number }
-export interface OcrSuggestion { id: string; text: string; confidence: number; crops: OcrCrop[] }
+export interface OcrSuggestion {
+  id: string;
+  text: string;
+  confidence: number;
+  crops: OcrCrop[];
+  mfsr_data_url?: string;
+  mfsr_text?: string;
+  mfsr_confidence?: number;
+  best_crop_index?: number;
+  readability_score?: number;
+  lighting?: "dark" | "day";
+  mean_luma?: number;
+}
 interface OcrJob { id: string; model?: string; status: string; phase: string; progress: number; completed: number; total: number; elapsed_seconds: number; eta_seconds: number | null; error: string | null }
 export interface OcrResult { model?: string; job: OcrJob | null; suggestions: OcrSuggestion[]; stale: boolean }
 

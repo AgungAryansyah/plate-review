@@ -6,6 +6,13 @@ import type { BoxDraft } from "./box-draft";
 import type { BoxClip, BoxClipDetail, BoxDoneResult, BoxSaveResult, BoxSettings, BoxTrack, Detection } from "./box-contracts";
 import "./BoxReview.css";
 import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, prefetchOcr, useOcr, useOcrModels } from "./OcrJobs";
+import {
+  NationwideDeck,
+  NationwideProgressBar,
+  extractNationwideLighting,
+  extractNationwideQuality,
+  pickDiverseNextNationwideClip,
+} from "./NationwideDeck";
 
 const CANDIDATES_PER_PAGE = 24;
 const PLAYBACK_RATES = [0.25, 0.5, 1, 2, 4] as const;
@@ -30,12 +37,6 @@ function extractCameraId(name: string): string | null {
   if (nw) return nw[1].toLowerCase();
   const match = /^camera-(\d+)/i.exec(name);
   return match ? `camera-${match[1]}` : null;
-}
-
-function extractStreamQuality(name: string): string | null {
-  const m = /_(hevc|h265|h264|avc|vp9|av1|mjpeg)-(\d+p)-(\d+)fps_/i.exec(name);
-  if (!m) return null;
-  return `${m[1].toUpperCase()} · ${m[2]} · ${m[3]}fps`;
 }
 
 function clock(ms: number) {
@@ -107,6 +108,8 @@ export default function BoxReview({
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(new Set());
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [detail, setDetail] = useState<BoxClipDetail | null>(null);
+  const [nationwideDeckOpen, setNationwideDeckOpen] = useState(isNationwideMode);
+  const [diverseNextClipId, setDiverseNextClipId] = useState<string | null>(null);
   const ocrModels = useOcrModels();
   const ocr = useOcr(detail?.clip.id ?? null, ocrModels.model);
   const [tracksExpanded, setTracksExpanded] = useState(false);
@@ -778,10 +781,32 @@ export default function BoxReview({
 
   const selectClip = useCallback((clip: BoxClip) => {
     activeClip.current = null; setDraftConflict(null); setInvalidDraft(false); setDraftWarning("");
-    setDetail(null); setTracksExpanded(false); setCandidatePage(0); setJobLogOpen(false); setCurrentMs(0); setPlaying(false); setVideoFailed(false);
+    setDetail(null); setTracksExpanded(false); setNationwideDeckOpen(isNationwideMode); setCandidatePage(0); setJobLogOpen(false); setCurrentMs(0); setPlaying(false); setVideoFailed(false);
     setFramePreview(false); setDecodedFrame(null); setShowBoxes(true); setZoom(1); setPan({ x: 0, y: 0 });
     void loadDetail(clip.id);
-  }, [loadDetail]);
+  }, [isNationwideMode, loadDetail]);
+
+  const needLabelNationwideClips = useMemo(
+    () => (isNationwideMode ? scopedClips.filter((clip) => reviewState(clip) === "need_label") : []),
+    [isNationwideMode, scopedClips],
+  );
+
+  useEffect(() => {
+    if (!isNationwideMode || !detail) {
+      setDiverseNextClipId(null);
+      return;
+    }
+    const pool = needLabelNationwideClips.filter((c) => c.id !== detail.clip.id);
+    if (diverseNextClipId && pool.some((c) => c.id === diverseNextClipId)) return;
+    const picked = pickDiverseNextNationwideClip(scopedClips, pool, detail.clip.id);
+    setDiverseNextClipId(picked?.id ?? null);
+  }, [detail?.clip.id, diverseNextClipId, isNationwideMode, needLabelNationwideClips, scopedClips]);
+
+  const startSmartNationwideReview = useCallback(() => {
+    const pool = needLabelNationwideClips.length ? needLabelNationwideClips : filteredClips;
+    const picked = pickDiverseNextNationwideClip(scopedClips, pool);
+    if (picked) selectClip(picked);
+  }, [filteredClips, needLabelNationwideClips, scopedClips, selectClip]);
 
   const openAdjacentClip = useCallback((delta: -1 | 1) => {
     if (!detail || filteredClips.length === 0) return;
@@ -796,6 +821,13 @@ export default function BoxReview({
 
   const nextClipCandidate = useCallback(() => {
     if (!detail) return null;
+    if (isNationwideMode) {
+      if (diverseNextClipId && diverseNextClipId !== detail.clip.id) {
+        const match = scopedClips.find((c) => c.id === diverseNextClipId && reviewState(c) === "need_label");
+        if (match) return match;
+      }
+      return pickDiverseNextNationwideClip(scopedClips, needLabelNationwideClips, detail.clip.id);
+    }
     const currentIndex = filteredClips.findIndex((clip) => clip.id === detail.clip.id);
     if (currentIndex === -1) return filteredClips.find((clip) => clip.id !== detail.clip.id) ?? null;
     for (let offset = 1; offset < filteredClips.length; offset++) {
@@ -803,7 +835,7 @@ export default function BoxReview({
       if (candidate.id !== detail.clip.id) return candidate;
     }
     return null;
-  }, [detail, filteredClips]);
+  }, [detail, diverseNextClipId, filteredClips, isNationwideMode, needLabelNationwideClips, scopedClips]);
 
   useEffect(() => {
     if (!detail || jobIsActive) return;
@@ -831,13 +863,13 @@ export default function BoxReview({
   const queueBackgroundAction = useCallback((
     clipId: string,
     clipName: string,
-    prevReviewState: BoxClip["review_state"],
-    optimisticState: BoxClip["review_state"],
+    prevPatch: Partial<BoxClip>,
+    optimisticPatch: Partial<BoxClip>,
     actionLabel: string,
     task: () => Promise<BoxClip>,
   ) => {
     detailPrefetchRef.current.delete(clipId);
-    updateClipInList(clipId, { review_state: optimisticState });
+    updateClipInList(clipId, optimisticPatch);
     setPendingSyncCount((count) => count + 1);
     let run!: Promise<void>;
     run = (async () => {
@@ -857,7 +889,7 @@ export default function BoxReview({
         draftStorageFailed.current[clipId] = false;
         updateClipInList(clipId, confirmed);
       } catch (reason) {
-        updateClipInList(clipId, { review_state: prevReviewState });
+        updateClipInList(clipId, prevPatch);
         const detailMsg = reason instanceof Error ? reason.message : "Request failed";
         setBgSyncError(`${actionLabel} failed for ${clipName}: ${detailMsg}. Your browser draft is preserved — reopen it to retry.`);
       } finally {
@@ -875,21 +907,22 @@ export default function BoxReview({
       await markDone();
       return;
     }
-    const hasChosen = tracks.some((track) => track.selected && track.plate_text.trim().length > 0 && (filteredDetectionsById.get(track.id)?.length ?? 0) > 0);
-    if (!hasChosen) {
+    const chosenCount = tracks.filter((track) => track.selected && track.plate_text.trim().length > 0 && (filteredDetectionsById.get(track.id)?.length ?? 0) > 0).length;
+    if (chosenCount === 0) {
       setError("Include at least one box, enter its plate text, and keep detections after filtering");
       return;
     }
     const clipId = detail.clip.id;
     const clipName = detail.clip.name;
-    const prevState = detail.clip.review_state;
+    const prevPatch: Partial<BoxClip> = { review_state: detail.clip.review_state, verified_plate_count: detail.clip.verified_plate_count };
+    const optimisticPatch: Partial<BoxClip> = { review_state: "complete", verified_plate_count: chosenCount };
     const payload = {
       expected_revision: detail.revision,
       tracks: tracks.map(({ id, selected, plate_text }) => ({ id, selected, plate_text })),
       settings: { ...settings },
     };
     setError(""); setDoneMessage("");
-    queueBackgroundAction(clipId, clipName, prevState, "complete", "Done", async () => {
+    queueBackgroundAction(clipId, clipName, prevPatch, optimisticPatch, "Done", async () => {
       const result = await api<BoxDoneResult>(`/api/boxes/clips/${encodeURIComponent(clipId)}/done`, json("POST", payload));
       return result.clip.clip;
     });
@@ -905,14 +938,15 @@ export default function BoxReview({
     }
     const clipId = detail.clip.id;
     const clipName = detail.clip.name;
-    const prevState = detail.clip.review_state;
+    const prevPatch: Partial<BoxClip> = { review_state: detail.clip.review_state, verified_plate_count: detail.clip.verified_plate_count };
+    const optimisticPatch: Partial<BoxClip> = { review_state: "closed_without_export", verified_plate_count: 0 };
     const payload = {
       expected_revision: detail.revision,
       tracks: tracks.map(({ id }) => ({ id, selected: false, plate_text: "" })),
       settings: { ...settings },
     };
     setError(""); setDoneMessage("");
-    queueBackgroundAction(clipId, clipName, prevState, "closed_without_export", "Mark unreadable", async () => {
+    queueBackgroundAction(clipId, clipName, prevPatch, optimisticPatch, "Mark unreadable", async () => {
       const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(clipId)}/close`, json("POST", payload));
       return saved.clip;
     });
@@ -1073,7 +1107,7 @@ export default function BoxReview({
         else setDraftWarning("The browser draft could not be removed.");
       }
     }}>Discard unreadable draft</button></div>}
-    {!detail ? <section className="box-library">{!isAutoLikeMode && <nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>}{!isAutoLikeMode && libraryView === "ocr" ? <OcrQueue clips={scopedClips} models={ocrModels} onOpenClip={selectClip} /> : <><div className="box-library-heading"><div><p className="eyebrow">{isNationwideMode ? "TEACHER V2 · MULTI-REGION PILOT" : isAutoMode ? "DISTILLED AUTO-LABELER" : "PLATE DATASET"}</p><h2>{isNationwideMode ? "Nationwide ATCS clips" : isAutoMode ? "Auto-labeled clips" : "Plate clips"}</h2><p>{isNationwideMode ? "Codec & FPS-ranked Indonesian ATCS clips screened by Teacher v2's Readability Gate. Verify 500–1,000 multi-region plates to calibrate Teacher v3." : isAutoMode ? "Pre-cut clips with detector boxes and PP-OCRv6 suggestions. Verify or fix each plate, then click Done (or Unreadable if no plate can be read)." : "Filter by review and segmentation status. Complete means a reviewer clicked Done."}</p></div><div className="box-library-heading-right"><button type="button" className={`secondary-button dashboard-toggle-btn ${dashboardOpen ? "active" : ""}`} aria-expanded={dashboardOpen} onClick={() => setDashboardOpen((open) => !open)}>{dashboardOpen ? (isNationwideMode ? "Hide region dashboard" : "Hide camera dashboard") : (isNationwideMode ? "Region dashboard" : "Camera dashboard")}</button><span className="box-count">{isAutoLikeMode ? `${autoCounts.complete} done · ${autoCounts.closed} unreadable · ${autoCounts.needLabel} to review · ${filteredClips.length} shown` : `${filteredClips.length} of ${scopedClips.length} clips`}</span></div></div>
+    {!detail ? <section className="box-library">{!isAutoLikeMode && <nav className="ocr-view-nav" aria-label="Dataset views"><button type="button" aria-pressed={libraryView === "clips"} onClick={() => setLibraryView("clips")}>Plate clips</button><button type="button" aria-pressed={libraryView === "ocr"} onClick={() => setLibraryView("ocr")}>OCR jobs</button></nav>}{!isAutoLikeMode && libraryView === "ocr" ? <OcrQueue clips={scopedClips} models={ocrModels} onOpenClip={selectClip} /> : <>{isNationwideMode && <NationwideProgressBar clips={scopedClips} />}<div className="box-library-heading"><div><p className="eyebrow">{isNationwideMode ? "TEACHER V2 · MULTI-REGION PILOT" : isAutoMode ? "DISTILLED AUTO-LABELER" : "PLATE DATASET"}</p><h2>{isNationwideMode ? "Nationwide ATCS clips" : isAutoMode ? "Auto-labeled clips" : "Plate clips"}</h2><p>{isNationwideMode ? "Codec & FPS-ranked Indonesian ATCS clips screened by Teacher v2's Readability Gate. Verify 500–1,000 multi-region plates to calibrate Teacher v3." : isAutoMode ? "Pre-cut clips with detector boxes and PP-OCRv6 suggestions. Verify or fix each plate, then click Done (or Unreadable if no plate can be read)." : "Filter by review and segmentation status. Complete means a reviewer clicked Done."}</p></div><div className="box-library-heading-right">{isNationwideMode && scopedClips.length > 0 && <button type="button" className="primary-button nw-start-btn" disabled={needLabelNationwideClips.length === 0 && filteredClips.length === 0} onClick={startSmartNationwideReview}>Start smart random review ({needLabelNationwideClips.length} left)</button>}<button type="button" className={`secondary-button dashboard-toggle-btn ${dashboardOpen ? "active" : ""}`} aria-expanded={dashboardOpen} onClick={() => setDashboardOpen((open) => !open)}>{dashboardOpen ? (isNationwideMode ? "Hide region dashboard" : "Hide camera dashboard") : (isNationwideMode ? "Region dashboard" : "Camera dashboard")}</button><span className="box-count">{isAutoLikeMode ? `${autoCounts.complete} done · ${autoCounts.closed} unreadable · ${autoCounts.needLabel} to review · ${filteredClips.length} shown` : `${filteredClips.length} of ${scopedClips.length} clips`}</span></div></div>
       {dashboardOpen && <section className="camera-dashboard" aria-label={isNationwideMode ? "Region distribution dashboard" : "Camera distribution dashboard"}>
         <div className="camera-dashboard-head">
           <div>
@@ -1120,12 +1154,30 @@ export default function BoxReview({
       {loading && <p className="box-loading">Loading clip…</p>}
       {(() => {
         const labels = { complete: "Complete", closed_without_export: "Unreadable", need_label: "Need label", failed: "Failed", unsegmented: "Unsegmented", processing: "Processing" } as const;
-        return filteredClips.length ? <div className="clip-grid">{filteredClips.map((clip) => { const displayState = reviewState(clip); const displayLabel = labels[displayState as keyof typeof labels] ?? displayState; const autoSrc = isAutoMode ? autoSourceOf(clip) : null; const qualityBadge = isNationwideMode ? extractStreamQuality(clip.name) : null; return <article className="clip-card-wrap" key={clip.id}>{!isAutoLikeMode && (clip.status === "unsegmented" || clip.status === "failed") && <input className="clip-select" type="checkbox" aria-label={`Select ${clip.name} for segmentation`} checked={selectedClipIds.has(clip.id)} disabled={!!batchProgress} onChange={() => toggleClipSelection(clip.id)} />}<button className="clip-card" onClick={() => selectClip(clip)}><span className="clip-card-badges"><span className={`clip-status ${displayState}`}>{displayLabel}</span>{autoSrc && <span className={`clip-source-badge ${autoSrc}`}>{autoSrc === "codex" ? "Codex" : "Student"}</span>}{qualityBadge && <span className="clip-source-badge quality">{qualityBadge}</span>}</span><strong>{clip.name}</strong><span>{clock(clip.duration_ms)} <i>·</i> {size(clip.bytes)}</span>{clip.status === "running" || clip.status === "queued" ? <span className="clip-progress"><i style={{ width: `${Math.round(clip.progress * 100)}%` }} /></span> : null}{clip.error && <span className="clip-error">{clip.error}</span>}</button></article>;})}</div> : !loading && <div className="box-empty"><span>▧</span><h3>{scopedClips.length === 0 ? (isNationwideMode ? "No nationwide ATCS clips ingested yet" : isAutoMode ? "No auto-labeled clips ingested yet" : "No clips available") : statusFilter === "all" ? "No matching clips" : `No ${statusFilter === "need_label" ? "clips need labeling" : statusFilter === "closed_without_export" ? "unreadable clips" : statusFilter === "unsegmented" ? "unsegmented clips" : `${statusFilter} clips`}`}</h3><p>{scopedClips.length === 0 && isNationwideMode ? "Teacher v2 nationwide ATCS clips will stream here continuously from 3060-1 as readable multi-region tracks are harvested." : scopedClips.length === 0 && isAutoMode ? "Auto-labeled bundles will appear here as soon as they are ingested from the batch pipeline." : "Choose another filter to see clips in a different state."}</p></div>;
+        return filteredClips.length ? <div className="clip-grid">{filteredClips.map((clip) => { const displayState = reviewState(clip); const displayLabel = labels[displayState as keyof typeof labels] ?? displayState; const autoSrc = isAutoMode ? autoSourceOf(clip) : null; const qualityBadge = isNationwideMode ? extractNationwideQuality(clip.name) : null; const lightingBadge = isNationwideMode ? extractNationwideLighting(clip.name) : null; return <article className="clip-card-wrap" key={clip.id}>{!isAutoLikeMode && (clip.status === "unsegmented" || clip.status === "failed") && <input className="clip-select" type="checkbox" aria-label={`Select ${clip.name} for segmentation`} checked={selectedClipIds.has(clip.id)} disabled={!!batchProgress} onChange={() => toggleClipSelection(clip.id)} />}<button className="clip-card" onClick={() => selectClip(clip)}><span className="clip-card-badges"><span className={`clip-status ${displayState}`}>{displayLabel}</span>{autoSrc && <span className={`clip-source-badge ${autoSrc}`}>{autoSrc === "codex" ? "Codex" : "Student"}</span>}{lightingBadge && lightingBadge !== "unknown" && <span className={`clip-source-badge ${lightingBadge}`}>{lightingBadge === "dark" ? "DARK" : "DAY"}</span>}{qualityBadge && <span className="clip-source-badge quality">{qualityBadge}</span>}</span><strong>{clip.name}</strong><span>{clock(clip.duration_ms)} <i>·</i> {size(clip.bytes)}</span>{clip.status === "running" || clip.status === "queued" ? <span className="clip-progress"><i style={{ width: `${Math.round(clip.progress * 100)}%` }} /></span> : null}{clip.error && <span className="clip-error">{clip.error}</span>}</button></article>;})}</div> : !loading && <div className="box-empty"><span>▧</span><h3>{scopedClips.length === 0 ? (isNationwideMode ? "No nationwide ATCS clips ingested yet" : isAutoMode ? "No auto-labeled clips ingested yet" : "No clips available") : statusFilter === "all" ? "No matching clips" : `No ${statusFilter === "need_label" ? "clips need labeling" : statusFilter === "closed_without_export" ? "unreadable clips" : statusFilter === "unsegmented" ? "unsegmented clips" : `${statusFilter} clips`}`}</h3><p>{scopedClips.length === 0 && isNationwideMode ? "Teacher v2 nationwide ATCS clips will stream here continuously from 3060-1 as readable multi-region tracks are harvested." : scopedClips.length === 0 && isAutoMode ? "Auto-labeled bundles will appear here as soon as they are ingested from the batch pipeline." : "Choose another filter to see clips in a different state."}</p></div>;
       })()}
       </>}
-    </section> : <>
+    </section> : isNationwideMode && nationwideDeckOpen ? <NationwideDeck
+      detail={detail}
+      tracks={tracks}
+      suggestionsById={suggestionsById}
+      ocrResult={ocr.result}
+      nationwideClips={scopedClips}
+      filteredDetectionsById={filteredDetectionsById}
+      disabled={jobIsActive || !!draftConflict || invalidDraft || finalizing}
+      saving={saving}
+      onBackToLibrary={() => { requestSeq.current++; setJobLogOpen(false); setDetail(null); }}
+      onOpenFullEditor={() => setNationwideDeckOpen(false)}
+      onSkipRandom={() => {
+        const next = pickDiverseNextNationwideClip(scopedClips, needLabelNationwideClips, detail.clip.id);
+        if (next) selectClip(next);
+      }}
+      onUpdateTrack={updateTrack}
+      onDone={() => void markDoneAndNext()}
+      onUnreadable={() => void markUnreadableAndNext()}
+    /> : <>
       <div className="box-editor" hidden={tracksExpanded}>
-      <div className="box-detail-heading"><button className="back-button" title="Back to clips (Esc)" onClick={() => { requestSeq.current++; setJobLogOpen(false); setDetail(null); }}>←</button><div className="box-detail-title"><p className="eyebrow">TRIMMED CLIP</p><h2>{detail.clip.name}</h2><span>{clock(duration)} · {detail.meta.width} × {detail.meta.height} · {detail.meta.fps.toFixed(2)} fps · {detail.meta.frame_count.toLocaleString()} frames</span></div><div className="box-detail-nav"><button className="secondary-button" aria-label="Previous clip" title="Previous clip (P)" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(-1)}>Prev <kbd>P</kbd></button><button className="secondary-button" aria-label="Next clip" title="Next clip (N)" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next <kbd>N</kbd></button>{activeJob && <div className="box-job-popover"><button className={`secondary-button box-job-trigger ${jobLogOpen ? "active" : ""}`} aria-expanded={jobLogOpen} aria-label="Segmentation log" onClick={() => setJobLogOpen((open) => !open)}>Log <span>{Math.round(activeJob.progress * 100)}%</span></button>{jobLogOpen && <section className="box-job-popup" role="dialog" aria-label="Segmentation progress and log" aria-live="polite"><div className="box-job-popup-head"><div className="job-title"><strong>{activeJob.phase || activeJob.status}</strong><span>{Math.round(activeJob.progress * 100)}%</span></div><button className="box-job-close" aria-label="Close segmentation log" onClick={() => setJobLogOpen(false)}>×</button></div><div className="box-progress"><i style={{ width: `${Math.round(activeJob.progress * 100)}%` }} /></div>{activeJob.error && <p className="clip-error">{activeJob.error}</p>}<div className="box-job-log-meta"><span>Segmentation log</span><span>{activeJob.logs.length} lines</span></div><pre>{activeJob.logs.length ? activeJob.logs.join("\n") : jobIsActive ? "Waiting for worker output…" : "No worker output recorded."}</pre></section>}</div>}<button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻</button><span className={`clip-status ${detail.clip.status === "complete" ? detail.clip.review_state : detail.clip.status}`}>{detail.clip.status === "complete" ? (detail.clip.review_state === "need_label" ? "Need label" : detail.clip.review_state === "closed_without_export" ? "Unreadable" : "Complete") : detail.clip.status}</span></div></div>
+      <div className="box-detail-heading"><button className="back-button" title="Back to clips (Esc)" onClick={() => { requestSeq.current++; setJobLogOpen(false); setDetail(null); }}>←</button>{isNationwideMode && <button type="button" className="secondary-button" onClick={() => setNationwideDeckOpen(true)}>← 3-plate deck</button>}<div className="box-detail-title"><p className="eyebrow">TRIMMED CLIP</p><h2>{detail.clip.name}</h2><span>{clock(duration)} · {detail.meta.width} × {detail.meta.height} · {detail.meta.fps.toFixed(2)} fps · {detail.meta.frame_count.toLocaleString()} frames</span></div><div className="box-detail-nav"><button className="secondary-button" aria-label="Previous clip" title="Previous clip (P)" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(-1)}>Prev <kbd>P</kbd></button><button className="secondary-button" aria-label="Next clip" title="Next clip (N)" disabled={filteredClips.length <= 1} onClick={() => openAdjacentClip(1)}>Next <kbd>N</kbd></button>{activeJob && <div className="box-job-popover"><button className={`secondary-button box-job-trigger ${jobLogOpen ? "active" : ""}`} aria-expanded={jobLogOpen} aria-label="Segmentation log" onClick={() => setJobLogOpen((open) => !open)}>Log <span>{Math.round(activeJob.progress * 100)}%</span></button>{jobLogOpen && <section className="box-job-popup" role="dialog" aria-label="Segmentation progress and log" aria-live="polite"><div className="box-job-popup-head"><div className="job-title"><strong>{activeJob.phase || activeJob.status}</strong><span>{Math.round(activeJob.progress * 100)}%</span></div><button className="box-job-close" aria-label="Close segmentation log" onClick={() => setJobLogOpen(false)}>×</button></div><div className="box-progress"><i style={{ width: `${Math.round(activeJob.progress * 100)}%` }} /></div>{activeJob.error && <p className="clip-error">{activeJob.error}</p>}<div className="box-job-log-meta"><span>Segmentation log</span><span>{activeJob.logs.length} lines</span></div><pre>{activeJob.logs.length ? activeJob.logs.join("\n") : jobIsActive ? "Waiting for worker output…" : "No worker output recorded."}</pre></section>}</div>}<button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻</button><span className={`clip-status ${detail.clip.status === "complete" ? detail.clip.review_state : detail.clip.status}`}>{detail.clip.status === "complete" ? (detail.clip.review_state === "need_label" ? "Need label" : detail.clip.review_state === "closed_without_export" ? "Unreadable" : "Complete") : detail.clip.status}</span></div></div>
       <div className="box-layout"><section className="box-viewer"><div className="box-viewer-toolbar"><div><span className="live-dot" /> RAW SOURCE <span>·</span> {detail.clip.name}</div><div className="box-zoom-controls"><button aria-label="Zoom out" disabled={zoom <= 1} onClick={() => setZoomAt(zoom / 1.25)}>−</button><span>{Math.round(zoom * 100)}%</span><button aria-label="Zoom in" disabled={zoom >= 8} onClick={() => setZoomAt(zoom * 1.25)}>+</button><button onClick={() => setZoomAt(1)}>Reset</button></div><span>{clock(currentMs)} / {clock(duration)}</span></div><div className={`box-stage ${zoom > 1 ? "zoomed" : ""}`} ref={stageRef} onPointerDown={onStagePointerDown} onPointerMove={onStagePointerMove} onPointerUp={onStagePointerUp} onPointerCancel={onStagePointerUp}>
         <video ref={videoRef} className={showDecodedFrame ? "box-video-hidden" : ""} src={`/api/boxes/clips/${encodeURIComponent(detail.clip.id)}/stream`} preload="metadata" playsInline onTimeUpdate={(event) => setCurrentMs(event.currentTarget.currentTime * 1000)} onPlay={() => { if (!framePreview && !videoFailed) setPlaying(true); }} onPause={() => { if (!framePreview && !videoFailed) setPlaying(false); }} onError={() => setVideoFailed(true)} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />
         {showDecodedFrame && <div className="box-decoded-frame"><img draggable={false} onDragStart={(event) => event.preventDefault()} src={decodedFrame.src} alt={`Decoded source frame at ${clock(decodedFrame.timestampMs)}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />{(videoFailed || framePreview) && <span>{videoFailed ? "Video playback unavailable · showing decoded frame" : `Decoded frame preview · ${previewFps} frames per second`}{frameLoading ? " · loading next frame" : ""}</span>}</div>}

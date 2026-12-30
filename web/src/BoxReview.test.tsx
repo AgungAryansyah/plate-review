@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import BoxReview from "./BoxReview";
+import { pickDiverseNextNationwideClip } from "./NationwideDeck";
 
 const clip = { id: "clip-1", source_video_id: "video-1", export_job_id: "export-1", name: "drive-a-clip.mp4", bytes: 1500, duration_ms: 2100, status: "complete" as const, progress: 1, error: null };
 const detail = { clip, meta: { width: 1280, height: 720, fps: 25, frame_count: 53 }, tracks: [{ id: "box-01", selected: false, plate_text: "", detections: [0, 40, 80].map((timestamp_ms, frame) => ({ frame, timestamp_ms, x_min: 100, y_min: 200, x_max: 220, y_max: 240, confidence: 0.9 })) }], settings: { min_confidence: 0.45, jitter_px: 3, smoothing_radius: 2, minimum_frames: 2, max_area_fraction: 0.08, max_size_ratio: 3 }, revision: 7, job: null };
@@ -1082,5 +1083,174 @@ describe("Plate boxes", () => {
     await user.click(within(dash).getByRole("button", { name: /bandung/ }));
     expect(screen.getByRole("button", { name: /nw-bandung_dago-01/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /nw-pekanbaru_cam1/ })).not.toBeInTheDocument();
+  });
+
+  it("renders Nationwide 3-card deck with MFSR + best photo, 5-frame expand, 1k progress bar, and Done/Unreadable gating", async () => {
+    const nw1 = {
+      ...clip,
+      id: "nw-dark-1",
+      export_job_id: "nationwide-pilot-v2",
+      name: "nw-semarang_simpang-lima_hevc-1080p-25fps_dark_20261231-021500_0-35000.mp4",
+      review_state: "need_label" as const,
+      verified_plate_count: 0,
+    };
+    const nw2 = {
+      ...clip,
+      id: "nw-day-2",
+      export_job_id: "nationwide-pilot-v2",
+      name: "nw-bandung_dago_h264-1080p-25fps_day_20261231-101500_0-35000.mp4",
+      review_state: "need_label" as const,
+      verified_plate_count: 0,
+    };
+    const nwDone = {
+      ...clip,
+      id: "nw-done-0",
+      export_job_id: "nationwide-pilot-v2",
+      name: "nw-jakarta_tol-01_h264-720p-25fps_day_20261231-091500_0-35000.mp4",
+      review_state: "complete" as const,
+      verified_plate_count: 14,
+    };
+    const makeTrack = (id: string) => ({
+      id,
+      selected: false,
+      plate_text: "",
+      detections: [0, 500, 1000, 1500, 2000].map((timestamp_ms, frame) => ({
+        frame,
+        timestamp_ms,
+        x_min: 100,
+        y_min: 200,
+        x_max: 240,
+        y_max: 250,
+        confidence: 0.92,
+      })),
+    });
+    const nwDetail1 = {
+      ...detail,
+      clip: nw1,
+      tracks: [makeTrack("0"), makeTrack("1"), makeTrack("2"), makeTrack("3")],
+    };
+    const nwDetail2 = {
+      ...detail,
+      clip: nw2,
+      tracks: [makeTrack("0")],
+    };
+    const makeCrops = (txt: string) =>
+      [100, 600, 1100, 1600, 2100].map((timestamp_ms, i) => ({
+        frame: i * 10,
+        timestamp_ms,
+        box: [100, 200, 240, 250] as [number, number, number, number],
+        sharpness: i === 2 ? 950 : 400 + i * 50,
+        text: txt,
+        confidence: 0.93,
+      }));
+    const doneBodies: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/boxes/clips") return response([nw1, nw2, nwDone]);
+      if (path === "/api/boxes/ocr/models") return response({ models: [{ id: "pp-ocrv6-medium", label: "PP-OCRv6 Medium" }], default_model: "pp-ocrv6-medium" });
+      if (path.includes("/nw-dark-1/ocr?")) {
+        return response({
+          job: { id: "o1", status: "complete", phase: "complete", progress: 1, completed: 4, total: 4, elapsed_seconds: 1, eta_seconds: 0, error: null },
+          stale: false,
+          suggestions: [
+            { id: "0", text: "H1234AB", confidence: 0.95, mfsr_data_url: "data:image/jpeg;base64,/9j/4AAQ", best_crop_index: 2, readability_score: 0.91, crops: makeCrops("H1234AB") },
+            { id: "1", text: "D5678CD", confidence: 0.92, mfsr_data_url: "data:image/jpeg;base64,/9j/4AAQ", best_crop_index: 2, readability_score: 0.88, crops: makeCrops("D5678CD") },
+            { id: "2", text: "B9999EF", confidence: 0.89, mfsr_data_url: "data:image/jpeg;base64,/9j/4AAQ", best_crop_index: 2, readability_score: 0.84, crops: makeCrops("B9999EF") },
+            { id: "3", text: "L4321GH", confidence: 0.90, mfsr_data_url: "data:image/jpeg;base64,/9j/4AAQ", best_crop_index: 2, readability_score: 0.87, crops: makeCrops("L4321GH") },
+          ],
+        });
+      }
+      if (path.includes("/nw-day-2/ocr?")) return response({ job: null, stale: false, suggestions: [] });
+      if (path.endsWith("/nw-dark-1/done") && init?.method === "POST") {
+        doneBodies.push(JSON.parse(String(init.body)));
+        return response({ clip: { ...nwDetail1, clip: { ...nw1, review_state: "complete", verified_plate_count: 2 }, revision: 8 }, saved_to: "dataset-exports/nw-dark-1" });
+      }
+      if (path.endsWith("/nw-day-2")) return response(nwDetail2);
+      return response(nwDetail1);
+    }));
+    const user = userEvent.setup();
+    render(<BoxReview mode="nationwide" onBack={() => undefined} />);
+
+    // Progress bar to 1,000 shows existing 14 verified plates
+    expect(await screen.findByText(/14 \/ 1,000 verified plates/)).toBeInTheDocument();
+
+    // Open dark clip -> opens 3-card deck directly with 3 of 4 tracks
+    await user.click(await screen.findByRole("button", { name: /nw-semarang_simpang-lima/ }));
+    const deck = await screen.findByRole("region", { name: "Nationwide 3-plate review" });
+    const cards = within(deck).getAllByRole("listitem");
+    expect(cards).toHaveLength(3);
+
+    // Wait for OCR suggestions & verify MFSR + Best Photograph render on first card
+    await waitFor(() => expect(within(cards[0]).getByRole("button", { name: /Accept suggestion \(/ })).toBeEnabled());
+    expect(within(cards[0]).getByText("MULTI-FRAME RESULT")).toBeInTheDocument();
+    expect(within(cards[0]).getByText("BEST PHOTOGRAPH")).toBeInTheDocument();
+
+    // Expand reveals 5 interval frames
+    await user.click(within(cards[0]).getByRole("button", { name: "Expand (5 frames)" }));
+    expect(within(cards[0]).getAllByRole("img", { name: /Interval frame \d+ for track/ })).toHaveLength(5);
+
+    // Initially 0 accepted -> Done disabled, Unreadable enabled
+    const doneBtn = within(deck).getByRole("button", { name: /^Done/ });
+    const unreadBtn = within(deck).getByRole("button", { name: /^Unreadable/ });
+    expect(doneBtn).toBeDisabled();
+    expect(unreadBtn).toBeEnabled();
+
+    // Accept 2 of 3 cards -> Done enabled (showing 1 left as unreadable), Unreadable disabled
+    await user.click(within(cards[0]).getByRole("button", { name: /Accept suggestion/ }));
+    await user.click(within(cards[1]).getByRole("button", { name: /Accept suggestion/ }));
+    expect(doneBtn).toBeEnabled();
+    expect(doneBtn).toHaveTextContent("Save 2 readable · 1 left as unreadable → Next");
+    expect(unreadBtn).toBeDisabled();
+
+    // Click Done -> saves 2 accepted tracks, leaves others unchecked, advances & updates 1k progress bar to 16!
+    await user.click(doneBtn);
+    await waitFor(() => expect(doneBodies).toHaveLength(1));
+    const sent = doneBodies[0] as { tracks: { selected: boolean; plate_text: string }[] };
+    expect(sent.tracks.filter((t) => t.selected && t.plate_text)).toHaveLength(2);
+    expect(sent.tracks.filter((t) => !t.selected)).toHaveLength(2);
+    expect(await screen.findByText(/16 \/ 1,000 verified plates/)).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: nw2.name })).toBeInTheDocument();
+  });
+
+  it("diversity-weighted random sampler prioritizes scarce dark/night clips over abundant day clips while staying random", () => {
+    const dayClips = Array.from({ length: 24 }, (_, i) => ({
+      ...clip,
+      id: `day-${i}`,
+      export_job_id: "nationwide-pilot-v2",
+      name: `nw-bandung_cam${i}_h264-1080p-25fps_day_20261231-101500_0-35000.mp4`,
+      review_state: "need_label" as const,
+    }));
+    const darkClips = Array.from({ length: 3 }, (_, i) => ({
+      ...clip,
+      id: `dark-${i}`,
+      export_job_id: "nationwide-pilot-v2",
+      name: `nw-semarang_cam${i}_hevc-1080p-25fps_dark_20261231-021500_0-35000.mp4`,
+      review_state: "need_label" as const,
+    }));
+    const reviewedDay = Array.from({ length: 5 }, (_, i) => ({
+      ...clip,
+      id: `rev-day-${i}`,
+      export_job_id: "nationwide-pilot-v2",
+      name: `nw-bandung_done${i}_h264-1080p-25fps_day_20261231-111500_0-35000.mp4`,
+      review_state: "complete" as const,
+    }));
+    const pool = [...dayClips, ...darkClips];
+    const all = [...pool, ...reviewedDay];
+
+    // Deterministic seeded PRNG across 200 draws
+    let seed = 1337;
+    const rng = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    let darkPicks = 0;
+    let dayPicks = 0;
+    for (let i = 0; i < 200; i++) {
+      const picked = pickDiverseNextNationwideClip(all, pool, undefined, rng);
+      if (picked?.id.startsWith("dark-")) darkPicks++;
+      else dayPicks++;
+    }
+    expect(darkPicks).toBeGreaterThan(dayPicks);
+    expect(dayPicks).toBeGreaterThan(0);
   });
 });

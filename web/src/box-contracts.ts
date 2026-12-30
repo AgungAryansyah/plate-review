@@ -11,6 +11,7 @@ export interface BoxClip {
   progress: number;
   error: string | null;
   review_state: "need_label" | "complete" | "closed_without_export";
+  verified_plate_count?: number;
 }
 
 export interface BoxDoneResult {

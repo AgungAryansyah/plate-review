@@ -95,6 +95,22 @@ pub struct Clip {
     pub progress: f64,
     pub error: Option<String>,
     pub review_state: String,
+    pub verified_plate_count: usize,
+}
+
+fn count_verified_plates(
+    reviewed_at_ms: Option<i64>,
+    closed_without_export: i64,
+    review_json: &str,
+) -> usize {
+    if closed_without_export != 0 || reviewed_at_ms.is_none() {
+        return 0;
+    }
+    serde_json::from_str::<Vec<Choice>>(review_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.selected && !c.plate_text.trim().is_empty())
+        .count()
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Job {
@@ -219,7 +235,7 @@ async fn latest_job(state: &AppState, id: &str) -> Result<Option<Job>, ApiError>
 }
 async fn clip(state: &AppState, id: &str) -> Result<Clip, ApiError> {
     let r = sqlx::query(
-        "SELECT id,source_video_id,export_job_id,name,bytes,duration_ms,reviewed_at_ms,closed_without_export FROM box_clips WHERE id=?",
+        "SELECT id,source_video_id,export_job_id,name,bytes,duration_ms,reviewed_at_ms,closed_without_export,review_json FROM box_clips WHERE id=?",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -227,6 +243,11 @@ async fn clip(state: &AppState, id: &str) -> Result<Clip, ApiError> {
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Clip not found"))?;
     let job = latest_job(state, id).await?;
+    let reviewed_at_ms: Option<i64> = r.get("reviewed_at_ms");
+    let closed_without_export: i64 = r.get("closed_without_export");
+    let review_json: String = r.get("review_json");
+    let verified_plate_count =
+        count_verified_plates(reviewed_at_ms, closed_without_export, &review_json);
     Ok(Clip {
         id: r.get("id"),
         source_video_id: r.get("source_video_id"),
@@ -240,14 +261,15 @@ async fn clip(state: &AppState, id: &str) -> Result<Clip, ApiError> {
             .unwrap_or_else(|| "unsegmented".into()),
         progress: job.as_ref().map(|j| j.progress).unwrap_or(0.),
         error: job.and_then(|j| j.error),
-        review_state: if r.get::<i64, _>("closed_without_export") != 0 {
+        review_state: if closed_without_export != 0 {
             "closed_without_export"
-        } else if r.get::<Option<i64>, _>("reviewed_at_ms").is_some() {
+        } else if reviewed_at_ms.is_some() {
             "complete"
         } else {
             "need_label"
         }
         .into(),
+        verified_plate_count,
     })
 }
 pub(crate) async fn source_path(state: &AppState, id: &str) -> Result<PathBuf, ApiError> {
@@ -387,7 +409,7 @@ pub async fn list(
     sync_jobs(&state).await?;
     let rows = sqlx::query(
         "SELECT c.id, c.source_video_id, c.export_job_id, c.name, c.bytes, c.duration_ms, \
-                c.reviewed_at_ms, c.closed_without_export, \
+                c.reviewed_at_ms, c.closed_without_export, c.review_json, \
                 j.status AS job_status, j.progress AS job_progress, j.error AS job_error \
          FROM box_clips c \
          LEFT JOIN box_jobs j ON j.id = ( \
@@ -400,26 +422,34 @@ pub async fn list(
     .map_err(ApiError::internal)?;
     let clips = rows
         .into_iter()
-        .map(|r| Clip {
-            id: r.get("id"),
-            source_video_id: r.get("source_video_id"),
-            export_job_id: r.get("export_job_id"),
-            name: r.get("name"),
-            bytes: r.get("bytes"),
-            duration_ms: r.get("duration_ms"),
-            status: r
-                .get::<Option<String>, _>("job_status")
-                .unwrap_or_else(|| "unsegmented".into()),
-            progress: r.get::<Option<f64>, _>("job_progress").unwrap_or(0.),
-            error: r.get("job_error"),
-            review_state: if r.get::<i64, _>("closed_without_export") != 0 {
-                "closed_without_export"
-            } else if r.get::<Option<i64>, _>("reviewed_at_ms").is_some() {
-                "complete"
-            } else {
-                "need_label"
+        .map(|r| {
+            let reviewed_at_ms: Option<i64> = r.get("reviewed_at_ms");
+            let closed_without_export: i64 = r.get("closed_without_export");
+            let review_json: String = r.get("review_json");
+            let verified_plate_count =
+                count_verified_plates(reviewed_at_ms, closed_without_export, &review_json);
+            Clip {
+                id: r.get("id"),
+                source_video_id: r.get("source_video_id"),
+                export_job_id: r.get("export_job_id"),
+                name: r.get("name"),
+                bytes: r.get("bytes"),
+                duration_ms: r.get("duration_ms"),
+                status: r
+                    .get::<Option<String>, _>("job_status")
+                    .unwrap_or_else(|| "unsegmented".into()),
+                progress: r.get::<Option<f64>, _>("job_progress").unwrap_or(0.),
+                error: r.get("job_error"),
+                review_state: if closed_without_export != 0 {
+                    "closed_without_export"
+                } else if reviewed_at_ms.is_some() {
+                    "complete"
+                } else {
+                    "need_label"
+                }
+                .into(),
+                verified_plate_count,
             }
-            .into(),
         })
         .collect();
     Ok(Json(clips))

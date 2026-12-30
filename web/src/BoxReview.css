@@ -230,4 +230,88 @@
 .candidate-pagination button { min-height: 36px; padding: 0 12px; font-size: 13px; }
 .sidebar-pagination { margin: 8px 10px 4px; font-size: 11px; }
 .sidebar-pagination button { min-height: 28px; padding: 0 8px; font-size: 11px; }
+.clip-source-badge.dark { border-color: #4b4776; color: #c7c0ff; background: #211f35; }
+.clip-source-badge.day { border-color: #6b5835; color: #f2cf8a; background: #2d2415; }
+.nw-start-btn { min-height: 31px; padding: 0 13px; font-size: 10px; font-weight: 600; }
+
+/* Nationwide 1k Progress Bar */
+.nw-progress-bar { margin: 0 0 18px; padding: 14px 16px; border: 1px solid #2b3544; border-radius: 10px; background: #151922; }
+.nw-progress-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.nw-progress-head strong { display: inline-block; margin-top: 4px; font-size: 16px; font-weight: 600; color: #ecf2f8; letter-spacing: -.015em; }
+.nw-progress-pct { margin-left: 8px; font: 600 11px var(--mono); color: #7ae0ca; }
+.nw-lighting-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nw-light-pill { display: inline-flex; align-items: center; padding: 4px 8px; border: 1px solid #323946; border-radius: 5px; font: 600 9px var(--mono); background: #1b202a; color: #b7c0cc; }
+.nw-light-pill.dark { border-color: #4b4776; color: #cec7ff; background: #211e36; }
+.nw-light-pill.day { border-color: #6b5835; color: #f3d28e; background: #2c2416; }
+.nw-light-pill.regions { border-color: #355873; color: #9cd0f8; background: #162432; }
+.nw-progress-track { width: 100%; height: 10px; border-radius: 99px; background: #212733; overflow: hidden; border: 1px solid #2d3545; }
+.nw-progress-track i { display: block; height: 100%; min-width: 2px; border-radius: 99px; background: linear-gradient(90deg, #3fb89e, #79e5ce); transition: width .28s ease; }
+
+/* Nationwide 3-Card Deck */
+.nw-deck-screen { flex: 1; min-height: 0; overflow: auto; padding: 20px 24px 36px; background: #111318; color: #e7e8ea; }
+.nw-deck-inner { max-width: 1480px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.nw-deck-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 14px 16px; border: 1px solid #29303c; border-radius: 10px; background: #161921; }
+.nw-deck-title { min-width: 0; flex: 1; }
+.nw-deck-title h2 { margin: 8px 0 0; font-size: 14px; font-weight: 600; color: #e4e8ee; overflow-wrap: anywhere; }
+.nw-deck-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nw-region-badge { padding: 4px 8px; border: 1px solid #365e88; border-radius: 5px; background: #17273a; color: #9ad2fc; font: 700 9px var(--mono); letter-spacing: .04em; }
+.nw-card-count-badge { padding: 4px 8px; border: 1px solid #313742; border-radius: 5px; background: #1b1f27; color: #9fa7b3; font: 500 9px var(--mono); }
+.nw-deck-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.nw-deck-header-actions button { min-height: 32px; padding: 0 11px; font-size: 11px; }
+
+.nw-card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
+@media (max-width: 1180px) { .nw-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .nw-card-grid { grid-template-columns: minmax(0, 1fr); } .nw-deck-screen { padding: 14px 12px 28px; } }
+
+.nw-plate-card { display: flex; flex-direction: column; gap: 12px; padding: 15px; border: 1px solid #323946; border-radius: 11px; background: #181c23; transition: border-color .16s, box-shadow .16s; }
+.nw-plate-card.accepted { border-color: #4db89f; box-shadow: 0 0 0 1px #4db89f44; background: #172120; }
+.nw-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.nw-card-top strong { font-size: 14px; font-weight: 600; color: #f0f3f7; }
+.nw-track-id { margin-left: 7px; font: 500 10px var(--mono); color: #848c99; }
+.nw-card-meta-pills { display: flex; align-items: center; gap: 6px; }
+.nw-read-pill { padding: 3px 7px; border: 1px solid #324a5e; border-radius: 5px; background: #16222d; color: #95cbef; font: 600 9px var(--mono); }
+.nw-status-pill { padding: 3px 7px; border-radius: 5px; font: 600 9px var(--mono); text-transform: uppercase; }
+.nw-status-pill.ok { border: 1px solid #3b7c6d; background: #1b342d; color: #8cebd5; }
+.nw-status-pill.pending { border: 1px solid #3b404c; background: #21252e; color: #9da4b0; }
+
+.nw-dual-evidence { display: grid; grid-template-columns: 1fr; gap: 10px; }
+.nw-evidence-box { margin: 0; padding: 9px; border: 1px solid #2b313d; border-radius: 8px; background: #12151b; display: flex; flex-direction: column; gap: 7px; }
+.nw-evidence-box.mfsr { border-color: #2f4b52; background: #11181c; }
+.nw-evidence-box figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; font: 600 9px var(--mono); color: #8d96a4; letter-spacing: .04em; }
+.nw-evidence-box figcaption strong { font-size: 12px; color: #9af0dc; letter-spacing: .03em; }
+.nw-evidence-box figcaption small { color: #8a92a0; font: 500 9px var(--mono); }
+.nw-evidence-box img { display: block; width: 100%; height: 92px; object-fit: contain; border-radius: 5px; background: #07080a; border: 1px solid #262c36; }
+.nw-mfsr-fallback { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 92px; border-radius: 5px; background: #0a0d11; border: 1px dashed #2e3b44; gap: 4px; text-align: center; padding: 6px; }
+.nw-mfsr-big-text { font: 700 20px var(--mono); color: #9cf2de; letter-spacing: .08em; }
+.nw-mfsr-fallback small { color: #8994a2; font: 500 10px var(--mono); }
+.nw-photo-missing { margin: 0; height: 92px; display: grid; place-items: center; color: #848b97; font-size: 11px; }
+
+.nw-card-controls { display: flex; flex-direction: column; gap: 9px; }
+.nw-plate-input-wrap { display: flex; flex-direction: column; gap: 4px; }
+.nw-plate-input-wrap span { font-size: 10px; color: #98a0ad; }
+.nw-plate-input-wrap .plate-entry { height: 38px; font-size: 15px; font-weight: 600; letter-spacing: .06em; padding: 0 10px; }
+.nw-card-buttons { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.nw-card-buttons button { min-height: 36px; font-size: 11px; padding: 0 11px; }
+.nw-accept-btn { flex: 1 1 150px; font-weight: 600; }
+.nw-expand-btn.active { border-color: #5ca89a; color: #c7f5ea; background: #1a2d2a; }
+
+.nw-expand-strip { padding-top: 10px; border-top: 1px solid #2a303b; display: flex; flex-direction: column; gap: 8px; }
+.nw-expand-caption { margin: 0; font-size: 10px; color: #9aa3b0; }
+.nw-expand-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 7px; }
+.nw-interval-item { margin: 0; padding: 6px; border: 1px solid #2a303b; border-radius: 6px; background: #11141a; display: flex; flex-direction: column; gap: 5px; }
+.nw-interval-item img { width: 100%; height: 54px; object-fit: contain; border-radius: 4px; background: #07080a; }
+.nw-interval-item figcaption { display: flex; align-items: center; justify-content: space-between; gap: 4px; font: 500 9px var(--mono); color: #8c95a3; }
+.nw-interval-item figcaption b { color: #b5e9dd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.nw-bottom-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding-top: 6px; }
+@media (max-width: 640px) { .nw-bottom-actions { grid-template-columns: minmax(0, 1fr); } }
+.nw-big-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 76px; padding: 14px 18px; border-radius: 12px; cursor: pointer; transition: transform .12s, background .15s, border-color .15s, opacity .15s; text-align: center; }
+.nw-big-btn strong { font-size: 18px; font-weight: 700; letter-spacing: -.01em; }
+.nw-big-btn span { font-size: 11px; opacity: .88; }
+.nw-big-btn:disabled { opacity: .34; cursor: not-allowed; transform: none; }
+.nw-big-btn:not(:disabled):hover { transform: translateY(-1px); }
+.nw-big-done { border: 2px solid #48a78e; background: #1c3a31; color: #c7faec; }
+.nw-big-done:not(:disabled):hover { background: #234b3f; border-color: #68d6b9; }
+.nw-big-unreadable { border: 2px solid #8a4c4b; background: #361d1e; color: #ffd4d1; }
+.nw-big-unreadable:not(:disabled):hover { background: #472526; border-color: #b56563; }
 @media (max-width: 600px) { .topbar { min-width: 0; overflow-x: auto; } }
