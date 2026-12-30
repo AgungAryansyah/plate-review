@@ -655,7 +655,7 @@ pub async fn done(
             }
         }
         csv.flush()?;
-        std::fs::copy(&source, temp_for_worker.join(&output_video_for_worker))?;
+        copy_file_bytes(&source, &temp_for_worker.join(&output_video_for_worker))?;
         let manifest = serde_json::json!({"schema":"plate-box-dataset/v1", "video_id":clip_id, "source_name":source_name, "raw_video":"byte-for-byte copy of the original trimmed clip", "video_file":output_video_for_worker, "meta":meta, "settings":settings, "review_revision":revision});
         std::fs::write(temp_for_worker.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
         Ok(())
@@ -697,6 +697,12 @@ pub async fn done(
         clip: detail(&state, &id).await?,
         saved_to: format!("dataset-exports/{folder_name}"),
     }))
+}
+
+fn copy_file_bytes(src: &FsPath, dst: &FsPath) -> std::io::Result<u64> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    std::io::copy(&mut reader, &mut writer)
 }
 
 fn safe_stem(name: &str, id: &str) -> String {
@@ -780,9 +786,13 @@ async fn queue_clip(state: &AppState, id: &str, requested_by: &str) -> Result<Jo
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2775))
-            .await
-            .map_err(ApiError::internal)?;
+        if let Err(err) =
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2775)).await
+        {
+            if err.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(ApiError::internal(err));
+            }
+        }
     }
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     sqlx::query("INSERT INTO box_jobs(id,clip_id,requested_by,status,source_hash,created_at_ms) VALUES(?,?,?,'queued',?,?)").bind(&job_id).bind(id).bind(requested_by).bind(&source_hash).bind(now_ms()).execute(&mut *tx).await.map_err(|e|ApiError::conflict(format!("Cannot queue clip: {e}")))?;

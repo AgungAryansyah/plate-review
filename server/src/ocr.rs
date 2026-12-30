@@ -259,9 +259,13 @@ async fn tick(state: &AppState) -> Result<(), ApiError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2775))
-                .await
-                .map_err(ApiError::internal)?;
+            if let Err(err) =
+                tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2775)).await
+            {
+                if err.kind() != std::io::ErrorKind::PermissionDenied {
+                    return Err(ApiError::internal(err));
+                }
+            }
         }
         if !dir.join("request.json").exists() {
             atomic_write(
