@@ -5,7 +5,7 @@ import { clearBoxDraft, readBoxDraft, writeBoxDraft } from "./box-draft";
 import type { BoxDraft } from "./box-draft";
 import type { BoxClip, BoxClipDetail, BoxDoneResult, BoxSaveResult, BoxSettings, BoxTrack, Detection } from "./box-contracts";
 import "./BoxReview.css";
-import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, useOcr, useOcrModels } from "./OcrJobs";
+import { ModelSelector, OcrQueue, OcrStatus, OcrTrack, PlateCrop, prefetchOcr, useOcr, useOcrModels } from "./OcrJobs";
 
 const CANDIDATES_PER_PAGE = 24;
 const PLAYBACK_RATES = [0.25, 0.5, 1, 2, 4] as const;
@@ -119,6 +119,10 @@ export default function BoxReview({
   const activeClip = useRef<string | null>(null);
   const [doneMessage, setDoneMessage] = useState("");
   const [error, setError] = useState("");
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [bgSyncError, setBgSyncError] = useState("");
+  const detailPrefetchRef = useRef<Map<string, Promise<BoxClipDetail>>>(new Map());
+  const inFlightSavesRef = useRef<Map<string, Promise<void>>>(new Map());
   const [videoFailed, setVideoFailed] = useState(false);
   const [framePreview, setFramePreview] = useState(false);
   const [decodedFrame, setDecodedFrame] = useState<{ src: string; clipId: string; timestampMs: number } | null>(null);
@@ -315,7 +319,14 @@ export default function BoxReview({
     const seq = ++requestSeq.current;
     if (!quiet) { setLoading(true); setError(""); }
     try {
-      const loaded = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(id)}`);
+      const pendingSave = inFlightSavesRef.current.get(id);
+      if (pendingSave) await pendingSave;
+      if (seq !== requestSeq.current) return;
+      const prefetched = !quiet ? detailPrefetchRef.current.get(id) : undefined;
+      if (prefetched) detailPrefetchRef.current.delete(id);
+      const loaded = prefetched
+        ? await prefetched
+        : await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(id)}`);
       if (seq !== requestSeq.current) return;
       setDetail(loaded);
       activeClip.current = id;
@@ -337,7 +348,22 @@ export default function BoxReview({
     finally { if (!quiet && seq === requestSeq.current) setLoading(false); }
   }, []);
 
-  useEffect(() => { void refreshClips(); const timer = window.setInterval(() => void refreshClips(), 5000); return () => clearInterval(timer); }, [refreshClips]);
+  useEffect(() => { void refreshClips(); }, [refreshClips]);
+  useEffect(() => {
+    if (detail) return;
+    const hasActive = clips.some((item) => item.status === "queued" || item.status === "running");
+    const timer = window.setInterval(() => void refreshClips(), hasActive ? 5000 : 60000);
+    return () => clearInterval(timer);
+  }, [clips, detail, refreshClips]);
+  useEffect(() => {
+    if (pendingSyncCount === 0) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [pendingSyncCount]);
   useEffect(() => {
     if (!detail || (detail.clip.status !== "queued" && detail.clip.status !== "running")) return;
     const timer = window.setInterval(() => { void refreshClips(); void loadDetail(detail.clip.id, true); }, 1200);
@@ -759,19 +785,119 @@ export default function BoxReview({
     return null;
   }, [detail, filteredClips]);
 
+  useEffect(() => {
+    if (!detail || jobIsActive) return;
+    const candidate = nextClipCandidate();
+    if (!candidate || candidate.id === detail.clip.id) return;
+    const timer = window.setTimeout(() => {
+      const nextId = candidate.id;
+      if (!detailPrefetchRef.current.has(nextId) && !inFlightSavesRef.current.has(nextId)) {
+        if (detailPrefetchRef.current.size >= 4) {
+          const oldest = detailPrefetchRef.current.keys().next().value;
+          if (oldest) detailPrefetchRef.current.delete(oldest);
+        }
+        const req = api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(nextId)}`).catch((err) => {
+          detailPrefetchRef.current.delete(nextId);
+          throw err;
+        });
+        detailPrefetchRef.current.set(nextId, req);
+        void req.catch(() => {});
+      }
+      if (ocrModels.model) prefetchOcr(nextId, ocrModels.model);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [detail, jobIsActive, nextClipCandidate, ocrModels.model]);
+
+  const queueBackgroundAction = useCallback((
+    clipId: string,
+    clipName: string,
+    prevReviewState: BoxClip["review_state"],
+    optimisticState: BoxClip["review_state"],
+    actionLabel: string,
+    task: () => Promise<BoxClip>,
+  ) => {
+    detailPrefetchRef.current.delete(clipId);
+    updateClipInList(clipId, { review_state: optimisticState });
+    setPendingSyncCount((count) => count + 1);
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        let confirmed: BoxClip;
+        try {
+          confirmed = await task();
+        } catch (firstErr) {
+          const msg = firstErr instanceof Error ? firstErr.message : "";
+          const isClientError = /conflict|invalid|include at least|reopen|updated in another|not found/i.test(msg);
+          if (isClientError) throw firstErr;
+          await new Promise((resolve) => window.setTimeout(resolve, 600));
+          confirmed = await task();
+        }
+        clearBoxDraft(clipId);
+        delete liveDrafts.current[clipId];
+        draftStorageFailed.current[clipId] = false;
+        updateClipInList(clipId, confirmed);
+      } catch (reason) {
+        updateClipInList(clipId, { review_state: prevReviewState });
+        const detailMsg = reason instanceof Error ? reason.message : "Request failed";
+        setBgSyncError(`${actionLabel} failed for ${clipName}: ${detailMsg}. Your browser draft is preserved — reopen it to retry.`);
+      } finally {
+        if (inFlightSavesRef.current.get(clipId) === run) inFlightSavesRef.current.delete(clipId);
+        setPendingSyncCount((count) => Math.max(0, count - 1));
+      }
+    })();
+    inFlightSavesRef.current.set(clipId, run);
+  }, [updateClipInList]);
+
   const markDoneAndNext = useCallback(async () => {
-    if (!detail) return;
+    if (!detail || draftConflict || invalidDraft || saving || finalizing || detail.clip.review_state === "closed_without_export") return;
     const nextCandidate = nextClipCandidate();
-    const ok = await markDone();
-    if (ok && nextCandidate) selectClip(nextCandidate);
-  }, [detail, markDone, nextClipCandidate, selectClip]);
+    if (!nextCandidate) {
+      await markDone();
+      return;
+    }
+    const hasChosen = tracks.some((track) => track.selected && track.plate_text.trim().length > 0 && (filteredDetectionsById.get(track.id)?.length ?? 0) > 0);
+    if (!hasChosen) {
+      setError("Include at least one box, enter its plate text, and keep detections after filtering");
+      return;
+    }
+    const clipId = detail.clip.id;
+    const clipName = detail.clip.name;
+    const prevState = detail.clip.review_state;
+    const payload = {
+      expected_revision: detail.revision,
+      tracks: tracks.map(({ id, selected, plate_text }) => ({ id, selected, plate_text })),
+      settings: { ...settings },
+    };
+    setError(""); setDoneMessage("");
+    queueBackgroundAction(clipId, clipName, prevState, "complete", "Done", async () => {
+      const result = await api<BoxDoneResult>(`/api/boxes/clips/${encodeURIComponent(clipId)}/done`, json("POST", payload));
+      return result.clip.clip;
+    });
+    selectClip(nextCandidate);
+  }, [detail, draftConflict, filteredDetectionsById, finalizing, invalidDraft, markDone, nextClipCandidate, queueBackgroundAction, saving, selectClip, settings, tracks]);
 
   const markUnreadableAndNext = useCallback(async () => {
-    if (!detail) return;
+    if (!detail || draftConflict || invalidDraft || saving || finalizing) return;
     const nextCandidate = nextClipCandidate();
-    const ok = await closeReview(true);
-    if (ok && nextCandidate) selectClip(nextCandidate);
-  }, [closeReview, detail, nextClipCandidate, selectClip]);
+    if (!nextCandidate) {
+      await closeReview(true);
+      return;
+    }
+    const clipId = detail.clip.id;
+    const clipName = detail.clip.name;
+    const prevState = detail.clip.review_state;
+    const payload = {
+      expected_revision: detail.revision,
+      tracks: tracks.map(({ id }) => ({ id, selected: false, plate_text: "" })),
+      settings: { ...settings },
+    };
+    setError(""); setDoneMessage("");
+    queueBackgroundAction(clipId, clipName, prevState, "closed_without_export", "Mark unreadable", async () => {
+      const saved = await api<BoxClipDetail>(`/api/boxes/clips/${encodeURIComponent(clipId)}/close`, json("POST", payload));
+      return saved.clip;
+    });
+    selectClip(nextCandidate);
+  }, [closeReview, detail, draftConflict, finalizing, invalidDraft, nextClipCandidate, queueBackgroundAction, saving, selectClip, settings, tracks]);
 
   const togglePlay = useCallback(() => {
     if (framePreview || videoFailed) { setPlaying((value) => !value); return; }
@@ -904,6 +1030,8 @@ export default function BoxReview({
   return <main className={`box-review ${detail ? "has-detail" : ""}`}>
     {!detail && <header className="box-header"><div className="box-brand"><span className={`box-mark ${isAutoMode ? "auto-mark" : ""}`}>{isAutoMode ? "AU" : "BX"}</span><div><p className="eyebrow">{isAutoMode ? "AUTO-LABELED QUEUE" : "PLATE REVIEW / DATASET"}</p><h1>{isAutoMode ? "Auto review" : "Plate boxes"}</h1></div></div><div className="box-header-actions"><button className="secondary-button" onClick={onBack}>← Clip review</button><button className="secondary-button" aria-label="Refresh clips" onClick={() => void refreshClips()}>↻ Refresh</button></div></header>}
     {error && <div className="box-error" role="status">{error}</div>}
+    {bgSyncError && <div className="box-error" role="alert"><span>{bgSyncError}</span> <button type="button" className="secondary-button" onClick={() => setBgSyncError("")}>Dismiss</button></div>}
+    {pendingSyncCount > 0 && <div className="done-message" role="status">Syncing {pendingSyncCount} completed clip{pendingSyncCount === 1 ? "" : "s"} in background…</div>}
     {draftWarning && <div className="box-error" role="alert">{draftWarning}</div>}
     {draftConflict && detail && <div className="box-error" role="alert">A browser draft is from a different review revision. It is retained here; editing is paused to protect it.
       <details><summary>Show saved plate text</summary>{draftConflict.tracks.map((track) => <div key={track.id}>{track.id}: {track.plate_text || "(empty)"}</div>)}</details>

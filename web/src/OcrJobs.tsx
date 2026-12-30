@@ -30,19 +30,70 @@ export function useOcrModels() {
   return { settings, model, setModel, error, saveDefault };
 }
 
+const DEFAULT_VISIBLE_CROPS = 2;
+const ocrPrefetchCache = new Map<string, Promise<OcrResult>>();
+
+function preloadOcrCrops(clipId: string, result: OcrResult) {
+  if (typeof Image === "undefined" || result.stale || !result.suggestions?.length) return;
+  let count = 0;
+  for (const suggestion of result.suggestions) {
+    for (const crop of suggestion.crops.slice(0, DEFAULT_VISIBLE_CROPS)) {
+      if (count >= 6) return;
+      const [x1, y1, x2, y2] = crop.box;
+      const params = new URLSearchParams({
+        timestamp_ms: String(Math.round(crop.timestamp_ms)),
+        x1: String(Math.floor(x1)),
+        y1: String(Math.floor(y1)),
+        x2: String(Math.ceil(x2)),
+        y2: String(Math.ceil(y2)),
+      });
+      const img = new Image();
+      img.decoding = "async";
+      img.src = `/api/boxes/clips/${encodeURIComponent(clipId)}/frame?${params.toString()}`;
+      count++;
+    }
+  }
+}
+
+export function prefetchOcr(id: string, model: string) {
+  if (!id || !model) return;
+  const key = `${id}:${model}`;
+  if (ocrPrefetchCache.has(key)) return;
+  if (ocrPrefetchCache.size >= 6) {
+    const oldest = ocrPrefetchCache.keys().next().value;
+    if (oldest) ocrPrefetchCache.delete(oldest);
+  }
+  const req = api<OcrResult>(`/api/boxes/clips/${encodeURIComponent(id)}/ocr?model=${encodeURIComponent(model)}`)
+    .then((res) => {
+      preloadOcrCrops(id, res);
+      return res;
+    })
+    .catch((err) => {
+      ocrPrefetchCache.delete(key);
+      throw err;
+    });
+  ocrPrefetchCache.set(key, req);
+  void req.catch(() => {});
+}
+
 export function useOcr(id: string | null, model: string) {
   const currentRequest = useRef({ id, model });
   currentRequest.current = { id, model };
   const [result, setResult] = useState<OcrResult | null>(null);
   const [error, setError] = useState("");
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (usePrefetch = false) => {
     if (!id || !model) return;
     try {
-      const next = await api<OcrResult>(`/api/boxes/clips/${encodeURIComponent(id)}/ocr?model=${encodeURIComponent(model)}`);
+      const key = `${id}:${model}`;
+      const prefetched = usePrefetch ? ocrPrefetchCache.get(key) : undefined;
+      if (prefetched) ocrPrefetchCache.delete(key);
+      const next = prefetched
+        ? await prefetched
+        : await api<OcrResult>(`/api/boxes/clips/${encodeURIComponent(id)}/ocr?model=${encodeURIComponent(model)}`);
       if (currentRequest.current.id === id && currentRequest.current.model === model) { setResult(next); setError(""); }
     } catch (reason) { if (currentRequest.current.id === id && currentRequest.current.model === model) setError(reason instanceof Error ? reason.message : "Could not load OCR status"); }
   }, [id, model]);
-  useEffect(() => { setResult(null); setError(""); if (!id || !model) return; void refresh(); }, [id, model, refresh]);
+  useEffect(() => { setResult(null); setError(""); if (!id || !model) return; void refresh(true); }, [id, model, refresh]);
   const jobStatus = result?.job?.status;
   useEffect(() => {
     if (!id || !model || (jobStatus !== "queued" && jobStatus !== "running")) return;
@@ -144,8 +195,6 @@ export function PlateCrop({ clipId, timestampMs, box, label }: { clipId: string;
   });
   return <img src={`/api/boxes/clips/${encodeURIComponent(clipId)}/frame?${params.toString()}`} alt={label} loading="lazy" decoding="async" style={{ aspectRatio: `${cropWidth} / ${cropHeight}` }} onError={() => setFailed(true)} />;
 }
-
-const DEFAULT_VISIBLE_CROPS = 2;
 
 export function OcrTrack({ clipId, width, height, suggestion, stale, disabled = false, showMissing = false, onAccept, onUnreadable }: { clipId: string; width: number; height: number; suggestion?: OcrSuggestion; stale: boolean; disabled?: boolean; showMissing?: boolean; onAccept: (text: string) => void; onUnreadable: () => void }) {
   const [showAllCrops, setShowAllCrops] = useState(false);

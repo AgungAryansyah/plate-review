@@ -470,6 +470,7 @@ pub async fn frame(
     State(state): State<AppState>,
     Extension(_user): Extension<UserView>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<FrameQuery>,
 ) -> Result<Response, ApiError> {
     let (meta, duration_ms) = clip_meta_and_duration(&state, &id).await?;
@@ -479,9 +480,14 @@ pub async fn frame(
         .unwrap_or(0)
         .min(duration_ms.max(1) as u64 - 1);
     let path = source_path(&state, &id).await?;
+    let use_jpeg = crop.is_some()
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("image/jpeg") || v.contains("image/*"));
     static SLOTS: OnceLock<Semaphore> = OnceLock::new();
     let _slot = SLOTS
-        .get_or_init(|| Semaphore::new(2))
+        .get_or_init(|| Semaphore::new(8))
         .acquire()
         .await
         .map_err(ApiError::internal)?;
@@ -498,19 +504,39 @@ pub async fn frame(
     .arg(path)
     .args(["-frames:v", "1"]);
     if let Some((x, y, w, h)) = crop {
-        cmd.args(["-vf", &format!("format=rgb24,crop={w}:{h}:{x}:{y}")]);
+        let fmt = if use_jpeg { "yuvj444p" } else { "rgb24" };
+        cmd.args(["-vf", &format!("format={fmt},crop={w}:{h}:{x}:{y}")]);
     }
-    let output = cmd
-        .args(["-f", "image2pipe", "-c:v", "png", "-threads", "2", "pipe:1"])
+    let output = if use_jpeg {
+        cmd.args([
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "-threads",
+            "2",
+            "pipe:1",
+        ])
         .output()
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(ApiError::internal)?
+    } else {
+        cmd.args(["-f", "image2pipe", "-c:v", "png", "-threads", "2", "pipe:1"])
+            .output()
+            .await
+            .map_err(ApiError::internal)?
+    };
     if !output.status.success() || output.stdout.is_empty() {
         return Err(ApiError::bad("Could not decode this source frame"));
     }
     Response::builder()
-        .header(header::CONTENT_TYPE, "image/png")
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(
+            header::CONTENT_TYPE,
+            if use_jpeg { "image/jpeg" } else { "image/png" },
+        )
+        .header(header::CACHE_CONTROL, "private, max-age=86400, immutable")
         .body(Body::from(output.stdout))
         .map_err(ApiError::internal)
 }
@@ -1475,6 +1501,7 @@ mod tests {
             State(state.clone()),
             Extension(user.clone()),
             Path("clip".into()),
+            HeaderMap::new(),
             Query(FrameQuery::default()),
         )
         .await
@@ -1510,6 +1537,7 @@ mod tests {
             State(state.clone()),
             Extension(user.clone()),
             Path("clip".into()),
+            HeaderMap::new(),
             Query(FrameQuery {
                 timestamp_ms: Some(0),
                 x1: Some(101.2),
@@ -1526,9 +1554,10 @@ mod tests {
         assert_eq!(image_size("small.png", &small_bytes), (73, 32));
 
         let wide = frame(
-            State(state),
-            Extension(user),
+            State(state.clone()),
+            Extension(user.clone()),
             Path("clip".into()),
+            HeaderMap::new(),
             Query(FrameQuery {
                 timestamp_ms: Some(0),
                 x1: Some(0.0),
@@ -1543,6 +1572,28 @@ mod tests {
         let wide_bytes = wide.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&wide_bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(image_size("wide.png", &wide_bytes), (800, 500));
+
+        let mut jpeg_headers = HeaderMap::new();
+        jpeg_headers.insert(header::ACCEPT, HeaderValue::from_static("image/avif,image/webp,image/*,*/*;q=0.8"));
+        let jpeg_crop = frame(
+            State(state),
+            Extension(user),
+            Path("clip".into()),
+            jpeg_headers,
+            Query(FrameQuery {
+                timestamp_ms: Some(0),
+                x1: Some(101.2),
+                y1: Some(120.4),
+                x2: Some(173.8),
+                y2: Some(151.6),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(jpeg_crop.headers()[header::CONTENT_TYPE], "image/jpeg");
+        let jpeg_bytes = jpeg_crop.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&jpeg_bytes[..2], b"\xff\xd8");
+        assert_eq!(image_size("small.jpg", &jpeg_bytes), (73, 32));
     }
 
     #[tokio::test]

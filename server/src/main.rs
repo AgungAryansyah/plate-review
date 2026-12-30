@@ -17,7 +17,7 @@ use axum::{
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 use crate::{api::AppState, auth::LoginLimiter, config::Settings};
@@ -208,6 +208,7 @@ async fn serve() -> Result<()> {
             auth::check_origin,
         ))
         .layer(middleware::from_fn(revalidate_html))
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
     tokio::spawn(exports::worker(state.clone()));
