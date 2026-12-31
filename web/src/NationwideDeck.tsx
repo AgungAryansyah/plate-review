@@ -19,8 +19,17 @@ export function extractNationwideRegion(name: string): string {
 
 export function extractNationwideLighting(name: string): "dark" | "day" | "unknown" {
   if (/_dark_/i.test(name)) return "dark";
+  // Live ATCS streams captured during WIB night hours (18:00-05:59) can have bright
+  // overhead streetlamps / night-vision auto-exposure (luma ~90-110) previously tagged _day_.
+  if (/_atcs-/i.test(name)) {
+    const ts = /_\d{8}-(\d{2})\d{4}(?:-w\d+)?_/i.exec(name);
+    if (ts) {
+      const hour = Number(ts[1]);
+      if (Number.isFinite(hour) && (hour >= 18 || hour < 6)) return "dark";
+    }
+  }
   if (/_day_/i.test(name)) return "day";
-  const ts = /_\d{8}-(\d{2})\d{4}_/.exec(name);
+  const ts = /_\d{8}-(\d{2})\d{4}(?:-w\d+)?_/i.exec(name);
   if (ts) {
     const hour = Number(ts[1]);
     if (Number.isFinite(hour)) return hour >= 18 || hour < 6 ? "dark" : "day";
