@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import type { BoxClip, BoxClipDetail, BoxTrack, Detection } from "./box-contracts";
-import { PlateCrop } from "./OcrJobs";
+import { PlateCrop, plateCropUrl } from "./OcrJobs";
 import type { OcrCrop, OcrResult, OcrSuggestion } from "./OcrJobs";
+
+interface PreviewImage {
+  src: string;
+  alt: string;
+  title: string;
+  subtitle?: string;
+}
 
 export const NATIONWIDE_TARGET_PLATES = 1000;
 
@@ -275,11 +282,25 @@ export function NationwideDeck({
 }) {
   const [shownIds, setShownIds] = useState<string[]>([]);
   const [expandedCards, setExpandedCards] = useState<Set<string>>(new Set());
+  const [previewImage, setPreviewImage] = useState<PreviewImage | null>(null);
 
   useEffect(() => {
     setShownIds(pickRandomTrackIds(detail.tracks, 3));
     setExpandedCards(new Set());
+    setPreviewImage(null);
   }, [detail.clip.id, detail.tracks]);
+
+  useEffect(() => {
+    if (!previewImage) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPreviewImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewImage]);
 
   const shownTracks = useMemo(() => {
     const byId = new Map(tracks.map((t) => [t.id, t]));
@@ -393,11 +414,28 @@ export function NationwideDeck({
                         </strong>
                       </figcaption>
                       {suggestion?.mfsr_data_url ? (
-                        <img
-                          src={suggestion.mfsr_data_url}
-                          alt={`Multi-frame fused plate for track ${track.id}: ${suggestedText || "no text"}`}
-                          decoding="async"
-                        />
+                        <button
+                          type="button"
+                          className="nw-img-zoom-btn"
+                          title="Click to expand image"
+                          aria-label={`Zoom multi-frame result for Plate ${idx + 1}`}
+                          onClick={() =>
+                            setPreviewImage({
+                              src: suggestion.mfsr_data_url!,
+                              alt: `Multi-frame fused plate for track ${track.id}: ${suggestedText || "no text"}`,
+                              title: `Plate ${idx + 1} · Multi-Frame Result`,
+                              subtitle: suggestedText
+                                ? `${suggestedText} · ${Math.round(suggestedConf * 100)}%`
+                                : "No OCR",
+                            })
+                          }
+                        >
+                          <img
+                            src={suggestion.mfsr_data_url}
+                            alt={`Multi-frame fused plate for track ${track.id}: ${suggestedText || "no text"}`}
+                            decoding="async"
+                          />
+                        </button>
                       ) : (
                         <div className="nw-mfsr-fallback">
                           <span className="nw-mfsr-big-text">{suggestedText || "—"}</span>
@@ -416,14 +454,29 @@ export function NationwideDeck({
                         <small>{bestCrop ? formatTs(bestCrop.timestamp_ms) : "—"}</small>
                       </figcaption>
                       {bestCrop ? (
-                        <PlateCrop
-                          clipId={detail.clip.id}
-                          width={detail.meta.width}
-                          height={detail.meta.height}
-                          timestampMs={bestCrop.timestamp_ms}
-                          box={bestCrop.box}
-                          label={`Best plate photo for track ${track.id} at frame ${bestCrop.frame}`}
-                        />
+                        <button
+                          type="button"
+                          className="nw-img-zoom-btn"
+                          title="Click to expand image"
+                          aria-label={`Zoom best photograph for Plate ${idx + 1}`}
+                          onClick={() =>
+                            setPreviewImage({
+                              src: plateCropUrl(detail.clip.id, bestCrop.timestamp_ms, bestCrop.box),
+                              alt: `Best plate photo for track ${track.id} at frame ${bestCrop.frame}`,
+                              title: `Plate ${idx + 1} · Best Photograph`,
+                              subtitle: `${formatTs(bestCrop.timestamp_ms)}${bestCrop.text ? ` · ${bestCrop.text}` : ""}`,
+                            })
+                          }
+                        >
+                          <PlateCrop
+                            clipId={detail.clip.id}
+                            width={detail.meta.width}
+                            height={detail.meta.height}
+                            timestampMs={bestCrop.timestamp_ms}
+                            box={bestCrop.box}
+                            label={`Best plate photo for track ${track.id} at frame ${bestCrop.frame}`}
+                          />
+                        </button>
                       ) : (
                         <p className="nw-photo-missing">Plate image unavailable.</p>
                       )}
@@ -485,14 +538,31 @@ export function NationwideDeck({
                       <div className="nw-expand-grid">
                         {intervalFrames.map((crop, fi) => (
                           <figure key={`${track.id}-${crop.frame}-${fi}`} className="nw-interval-item">
-                            <PlateCrop
-                              clipId={detail.clip.id}
-                              width={detail.meta.width}
-                              height={detail.meta.height}
-                              timestampMs={crop.timestamp_ms}
-                              box={crop.box}
-                              label={`Interval frame ${fi + 1} for track ${track.id} at ${formatTs(crop.timestamp_ms)}`}
-                            />
+                            <button
+                              type="button"
+                              className="nw-img-zoom-btn"
+                              title="Click to expand image"
+                              aria-label={`Zoom interval frame ${fi + 1} for Plate ${idx + 1}`}
+                              onClick={() =>
+                                setPreviewImage({
+                                  src: plateCropUrl(detail.clip.id, crop.timestamp_ms, crop.box),
+                                  alt: `Interval frame ${fi + 1} for track ${track.id} at ${formatTs(crop.timestamp_ms)}`,
+                                  title: `Plate ${idx + 1} · Frame ${fi + 1}/${intervalFrames.length}`,
+                                  subtitle: `${formatTs(crop.timestamp_ms)}${
+                                    crop.text ? ` · ${crop.text} (${Math.round((crop.confidence ?? 0) * 100)}%)` : ` · f${crop.frame}`
+                                  }`,
+                                })
+                              }
+                            >
+                              <PlateCrop
+                                clipId={detail.clip.id}
+                                width={detail.meta.width}
+                                height={detail.meta.height}
+                                timestampMs={crop.timestamp_ms}
+                                box={crop.box}
+                                label={`Interval frame ${fi + 1} for track ${track.id} at ${formatTs(crop.timestamp_ms)}`}
+                              />
+                            </button>
                             <figcaption>
                               <span>{formatTs(crop.timestamp_ms)}</span>
                               {crop.text ? (
@@ -543,6 +613,27 @@ export function NationwideDeck({
           </button>
         </footer>
       </div>
+
+      {previewImage && (
+        <div
+          className="nw-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewImage.title}
+          onClick={() => setPreviewImage(null)}
+        >
+          <div className="nw-lightbox-dialog" onClick={(event) => event.stopPropagation()}>
+            <div className="nw-lightbox-head">
+              <div>
+                <strong>{previewImage.title}</strong>
+                {previewImage.subtitle && <span>{previewImage.subtitle}</span>}
+              </div>
+              <small>Click outside or press Esc to close</small>
+            </div>
+            <img className="nw-lightbox-img" src={previewImage.src} alt={previewImage.alt} />
+          </div>
+        </div>
+      )}
     </section>
   );
 }

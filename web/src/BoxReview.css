@@ -314,4 +314,17 @@
 .nw-big-done:not(:disabled):hover { background: #234b3f; border-color: #68d6b9; }
 .nw-big-unreadable { border: 2px solid #8a4c4b; background: #361d1e; color: #ffd4d1; }
 .nw-big-unreadable:not(:disabled):hover { background: #472526; border-color: #b56563; }
+
+/* Click-to-expand image button & lightbox popup */
+.nw-img-zoom-btn { display: block; width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; border-radius: 5px; transition: filter .14s, transform .14s; }
+.nw-img-zoom-btn:hover img { border-color: #62c4ad; filter: brightness(1.06); }
+.nw-img-zoom-btn:focus-visible { outline: 2px solid #62c4ad; outline-offset: 2px; }
+.nw-lightbox-backdrop { position: fixed; inset: 0; z-index: 1200; background: rgba(5, 7, 11, 0.84); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 24px; cursor: zoom-out; }
+.nw-lightbox-dialog { width: min(860px, 90vw); max-height: 90vh; display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid #3c4a5c; border-radius: 12px; background: #141821; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); cursor: default; }
+.nw-lightbox-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.nw-lightbox-head strong { font-size: 14px; font-weight: 600; color: #f1f5f9; }
+.nw-lightbox-head span { margin-left: 10px; font: 600 13px var(--mono); color: #8eead5; }
+.nw-lightbox-head small { font: 500 11px var(--mono); color: #8f99a8; }
+.nw-lightbox-img { display: block; width: 100%; max-height: 74vh; min-height: 220px; object-fit: contain; border-radius: 8px; background: #07080a; border: 1px solid #28303d; }
+
 @media (max-width: 600px) { .topbar { min-width: 0; overflow-x: auto; } }

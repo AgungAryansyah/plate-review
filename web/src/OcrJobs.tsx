@@ -45,23 +45,27 @@ export function useOcrModels() {
 const DEFAULT_VISIBLE_CROPS = 2;
 const ocrPrefetchCache = new Map<string, Promise<OcrResult>>();
 
+export function plateCropUrl(clipId: string, timestampMs: number, box: [number, number, number, number]): string {
+  const [x1, y1, x2, y2] = box;
+  const params = new URLSearchParams({
+    timestamp_ms: String(Math.round(timestampMs)),
+    x1: String(Math.floor(x1)),
+    y1: String(Math.floor(y1)),
+    x2: String(Math.ceil(x2)),
+    y2: String(Math.ceil(y2)),
+  });
+  return `/api/boxes/clips/${encodeURIComponent(clipId)}/frame?${params.toString()}`;
+}
+
 function preloadOcrCrops(clipId: string, result: OcrResult) {
   if (typeof Image === "undefined" || result.stale || !result.suggestions?.length) return;
   let count = 0;
   for (const suggestion of result.suggestions) {
     for (const crop of suggestion.crops.slice(0, DEFAULT_VISIBLE_CROPS)) {
       if (count >= 6) return;
-      const [x1, y1, x2, y2] = crop.box;
-      const params = new URLSearchParams({
-        timestamp_ms: String(Math.round(crop.timestamp_ms)),
-        x1: String(Math.floor(x1)),
-        y1: String(Math.floor(y1)),
-        x2: String(Math.ceil(x2)),
-        y2: String(Math.ceil(y2)),
-      });
       const img = new Image();
       img.decoding = "async";
-      img.src = `/api/boxes/clips/${encodeURIComponent(clipId)}/frame?${params.toString()}`;
+      img.src = plateCropUrl(clipId, crop.timestamp_ms, crop.box);
       count++;
     }
   }
@@ -198,14 +202,7 @@ export function PlateCrop({ clipId, timestampMs, box, label }: { clipId: string;
   const cropWidth = Math.max(1, x2 - x1);
   const cropHeight = Math.max(1, y2 - y1);
   if (failed) return <p role="status">Plate image unavailable.</p>;
-  const params = new URLSearchParams({
-    timestamp_ms: String(Math.round(timestampMs)),
-    x1: String(Math.floor(x1)),
-    y1: String(Math.floor(y1)),
-    x2: String(Math.ceil(x2)),
-    y2: String(Math.ceil(y2)),
-  });
-  return <img src={`/api/boxes/clips/${encodeURIComponent(clipId)}/frame?${params.toString()}`} alt={label} loading="lazy" decoding="async" style={{ aspectRatio: `${cropWidth} / ${cropHeight}` }} onError={() => setFailed(true)} />;
+  return <img src={plateCropUrl(clipId, timestampMs, box)} alt={label} loading="lazy" decoding="async" style={{ aspectRatio: `${cropWidth} / ${cropHeight}` }} onError={() => setFailed(true)} />;
 }
 
 export function OcrTrack({ clipId, width, height, suggestion, stale, disabled = false, showMissing = false, onAccept, onUnreadable }: { clipId: string; width: number; height: number; suggestion?: OcrSuggestion; stale: boolean; disabled?: boolean; showMissing?: boolean; onAccept: (text: string) => void; onUnreadable: () => void }) {

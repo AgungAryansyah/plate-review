@@ -1189,6 +1189,23 @@ describe("Plate boxes", () => {
     await user.click(within(cards[0]).getByRole("button", { name: "Expand (5 frames)" }));
     expect(within(cards[0]).getAllByRole("img", { name: /Interval frame \d+ for track/ })).toHaveLength(5);
 
+    // Click any plate image -> opens expanded lightbox popup; clicking dialog keeps it open; clicking backdrop closes it
+    await user.click(within(cards[0]).getByRole("button", { name: "Zoom multi-frame result for Plate 1" }));
+    const dialog = screen.getByRole("dialog", { name: "Plate 1 · Multi-Frame Result" });
+    expect(within(dialog).getByRole("img")).toBeInTheDocument();
+    // Clicking on the image itself keeps the popup open
+    await user.click(within(dialog).getByRole("img"));
+    expect(screen.getByRole("dialog", { name: "Plate 1 · Multi-Frame Result" })).toBeInTheDocument();
+    // Clicking anywhere on the backdrop beside it closes the popup
+    await user.click(dialog);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Clicking an expanded interval frame also opens popup and Escape closes it
+    await user.click(within(cards[0]).getByRole("button", { name: "Zoom interval frame 1 for Plate 1" }));
+    expect(screen.getByRole("dialog", { name: "Plate 1 · Frame 1/5" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
     // Initially 0 accepted -> Done disabled, Unreadable enabled
     const doneBtn = within(deck).getByRole("button", { name: /^Done/ });
     const unreadBtn = within(deck).getByRole("button", { name: /^Unreadable/ });
