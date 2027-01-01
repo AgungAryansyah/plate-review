@@ -4,12 +4,16 @@ import { ApiError, api, json } from "./api";
 import type { ExportJob, Interval, ReviewDraft, User, Video, VideoDetail } from "./contracts";
 import { draftKey, loadDraft, saveDraft } from "./storage";
 import BoxReview from "./BoxReview";
+import V3Review from "./V3Review";
 
 type SyncState = "saved" | "saving" | "offline" | "conflict" | "local_error";
 type LibrarySort = "recent" | "camera" | "folder";
-type AppMode = "clips" | "boxes" | "auto" | "nationwide";
+type AppMode = "clips" | "boxes" | "auto" | "nationwide" | "v3_ssl" | "protocol1" | "protocol2";
 
 function initialAppMode(): AppMode {
+  if (window.location.hash === "#v3-ssl") return "v3_ssl";
+  if (window.location.hash === "#protocol1") return "protocol1";
+  if (window.location.hash === "#protocol2") return "protocol2";
   if (window.location.hash === "#nationwide") return "nationwide";
   if (window.location.hash === "#auto") return "auto";
   if (window.location.hash === "#boxes") return "boxes";
@@ -132,7 +136,8 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [now, setNow] = useState(Date.now());
   const [appMode, setAppMode] = useState<AppMode>(initialAppMode);
-  const boxMode = appMode !== "clips";
+  const v3Mode = appMode === "v3_ssl" || appMode === "protocol1" || appMode === "protocol2";
+  const boxMode = appMode === "boxes" || appMode === "auto" || appMode === "nationwide";
   const [boxLibraryResetSeq, setBoxLibraryResetSeq] = useState(0);
   const [boxClipName, setBoxClipName] = useState<string | null>(null);
   const [libraryHidden, setLibraryHidden] = useState(false);
@@ -528,17 +533,17 @@ export default function App() {
       if (!keybindings || (event.target instanceof Element && event.target.closest('[role="switch"]') && event.code === "Space")) return;
       if (event.repeat && ["i", "o", "r", "n"].includes(event.key.toLowerCase())) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-        if (!boxMode && activeId) { event.preventDefault(); void flushRef.current(); }
+        if (!boxMode && !v3Mode && activeId) { event.preventDefault(); void flushRef.current(); }
         return;
       }
       if (editableTarget(event.target)) return;
       if (event.key === "?") { event.preventDefault(); setHelpOpen((value) => !value); return; }
       if (event.key === "Escape") {
 
-        if (!boxMode && activeId) { event.preventDefault(); void releaseAndClose(); }
+        if (!boxMode && !v3Mode && activeId) { event.preventDefault(); void releaseAndClose(); }
         return;
       }
-      if (boxMode) return;
+      if (boxMode || v3Mode) return;
       if (event.key.toLowerCase() === "h") { event.preventDefault(); setLibraryHidden((value) => !value); return; }
       const video = videoRef.current;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") { event.preventDefault(); if (event.shiftKey) redo(); else undo(); return; }
@@ -588,7 +593,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [keybindings, activeId, boxMode, changeZoom, currentTimeMs, helpOpen, jumpNext, markIn, markOut, markReviewed, redo, releaseAndClose, removeInterval, seek, speed, togglePlay, undo, zoom]);
+  }, [keybindings, activeId, boxMode, v3Mode, changeZoom, currentTimeMs, helpOpen, jumpNext, markIn, markOut, markReviewed, redo, releaseAndClose, removeInterval, seek, speed, togglePlay, undo, zoom]);
 
   const handleStageWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -679,7 +684,14 @@ export default function App() {
   }, []);
 
   const updateUrlHash = useCallback((mode: AppMode) => {
-    const nextHash = mode === "nationwide" ? "#nationwide" : mode === "auto" ? "#auto" : mode === "boxes" ? "#boxes" : "";
+    const nextHash =
+      mode === "v3_ssl" ? "#v3-ssl"
+      : mode === "protocol1" ? "#protocol1"
+      : mode === "protocol2" ? "#protocol2"
+      : mode === "nationwide" ? "#nationwide"
+      : mode === "auto" ? "#auto"
+      : mode === "boxes" ? "#boxes"
+      : "";
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
     }
@@ -691,7 +703,7 @@ export default function App() {
     updateUrlHash("clips");
   }, [updateUrlHash]);
 
-  const openDatasetMode = useCallback((target: "boxes" | "auto" | "nationwide", resetToLibrary = false) => {
+  const openDatasetMode = useCallback((target: Exclude<AppMode, "clips">, resetToLibrary = false) => {
     if (appMode === "clips") {
       void (async () => {
         await flushRef.current().catch(() => undefined);
@@ -730,12 +742,15 @@ export default function App() {
   return <div className={`app-shell ${keybindings ? "" : "keys-off"}`}>
     <header className="topbar">
       <div className="topbar-left">
-        <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{appMode === "nationwide" ? "Nationwide multi-region review" : appMode === "auto" ? "Auto-labeled review" : appMode === "boxes" ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
+        <div className="brand"><span className="brand-mark small">PR</span><div><strong>Plate Review</strong><span>{appMode === "v3_ssl" ? "Teacher v3 Nationwide SSL" : appMode === "protocol1" ? "Protocol 1 · All-HD trajectories" : appMode === "protocol2" ? "Protocol 2 · HD → Blind trajectories" : appMode === "nationwide" ? "Nationwide multi-region review" : appMode === "auto" ? "Auto-labeled review" : appMode === "boxes" ? "Plate box dataset" : "Manual clip selection"}</span></div></div>
         <nav className="topbar-nav" aria-label="Primary navigation">
           <button className={`nav-tab ${appMode === "clips" ? "active" : ""}`} aria-current={appMode === "clips" ? "page" : undefined} onClick={openClipReview}>Clip review</button>
           <button className={`nav-tab ${appMode === "boxes" && !boxClipName ? "active" : ""}`} aria-current={appMode === "boxes" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("boxes", true)}>Plate boxes</button>
           <button className={`nav-tab ${appMode === "auto" && !boxClipName ? "active" : ""}`} aria-current={appMode === "auto" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("auto", true)}>Auto review</button>
-          <button className={`nav-tab ${appMode === "nationwide" && !boxClipName ? "active" : ""}`} aria-current={appMode === "nationwide" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("nationwide", true)}>Nationwide review</button>
+          <button className={`nav-tab ${appMode === "nationwide" && !boxClipName ? "active" : ""}`} aria-current={appMode === "nationwide" && !boxClipName ? "page" : undefined} onClick={() => openDatasetMode("nationwide", true)}>Nationwide v2</button>
+          <button className={`nav-tab ${appMode === "v3_ssl" ? "active" : ""}`} aria-current={appMode === "v3_ssl" ? "page" : undefined} onClick={() => openDatasetMode("v3_ssl")}>Nationwide v3</button>
+          <button className={`nav-tab ${appMode === "protocol1" ? "active" : ""}`} aria-current={appMode === "protocol1" ? "page" : undefined} onClick={() => openDatasetMode("protocol1")}>Protocol 1</button>
+          <button className={`nav-tab ${appMode === "protocol2" ? "active" : ""}`} aria-current={appMode === "protocol2" ? "page" : undefined} onClick={() => openDatasetMode("protocol2")}>Protocol 2</button>
           {boxMode && boxClipName && <button className="nav-tab sub-tab" onClick={() => openDatasetMode(appMode === "nationwide" ? "nationwide" : appMode === "auto" ? "auto" : "boxes", true)} title={`Back to clip list from ${boxClipName}`}>Select clip</button>}
         </nav>
         <div className="jobs-popover"><button className="jobs-popover-trigger" aria-expanded={jobsPopoverOpen} onClick={() => setJobsPopoverOpen((value) => !value)}>Export jobs <span className="jobs-active-pill">{activeJobCount}</span><i>{jobsPopoverOpen ? "⌃" : "⌄"}</i></button>{jobsPopoverOpen && <div className="jobs-popover-panel"><div className="jobs-popover-heading"><strong>Clip exports</strong><span>{activeJobCount} active · {jobs.length} total</span></div>{jobs.length ? jobs.map((job) => <div className="job-row" key={job.id}><div className="job-line"><span>{job.status === "complete" ? "Export complete" : job.phase}</span><b>{job.status === "complete" ? "DONE" : `${Math.round(job.progress*100)}%`}</b></div><div className="job-progress"><i style={{ width: `${job.progress*100}%` }} /></div>{job.error && <span className="job-error">{job.error}</span>}{job.items.filter((item) => item.error).map((item) => <span className="job-error" key={item.id}>{item.video_id.slice(0,8)}: {item.error}</span>)}{job.items.flatMap((item) => item.outputs).map((output) => <a className="output-link" key={`${job.id}-${output.file_name}`} href={`/api/exports/${job.id}/files/${encodeURIComponent(output.file_name)}`} download={output.file_name}>{output.file_name}<span>{humanBytes(output.bytes)}</span></a>)}{(job.status === "complete" || job.status === "failed") && <a className="manifest-link" href={`/api/exports/${job.id}/manifest`} download={`${job.id}-manifest.json`}>Download manifest</a>}{job.status === "failed" && <button className="small-button" onClick={() => void api<ExportJob>(`/api/exports/${job.id}/retry`, json("POST", {})).then((updated) => setJobs((current) => current.map((item) => item.id === updated.id ? updated : item))).catch((reason) => setError(reason.message))}>Retry failed files</button>}</div>) : <p className="jobs-popover-empty">No clip exports yet.</p>}</div>}</div>
@@ -752,7 +767,7 @@ export default function App() {
         <button className="quiet-button" onClick={() => void logout()}>Sign out</button>
       </div>
     </header>
-    {boxMode ? <BoxReview key={appMode} mode={appMode === "nationwide" ? "nationwide" : appMode === "auto" ? "auto" : "boxes"} keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
+    {v3Mode ? <V3Review key={appMode} mode={appMode} /> : boxMode ? <BoxReview key={appMode} mode={appMode === "nationwide" ? "nationwide" : appMode === "auto" ? "auto" : "boxes"} keybindings={keybindings} onBack={openClipReview} libraryResetSeq={boxLibraryResetSeq} onDetailChange={handleBoxDetailChange} /> : <>
     {error && !activeVideo && <div className="global-notice" role="status"><span>{error}</span><button aria-label="Dismiss message" onClick={() => setError("")}>×</button></div>}
     <main className={`workspace ${activeId ? "has-editor" : ""} ${libraryHidden ? "library-hidden" : ""}`}>
       <aside className="library-panel">

@@ -8,6 +8,7 @@ mod exports;
 mod media;
 mod ocr;
 mod review;
+mod v3_review;
 
 use anyhow::{Context, Result};
 use axum::{
@@ -193,6 +194,16 @@ async fn serve() -> Result<()> {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/keybindings", put(auth::set_keybindings))
+        .route("/api/v3/summary", get(v3_review::summary))
+        .route("/api/v3/ssl", get(v3_review::list_ssl))
+        .route("/api/v3/ssl/{uid}/review", put(v3_review::save_ssl_review))
+        .route("/api/v3/trajectories", get(v3_review::list_trajectories))
+        .route(
+            "/api/v3/trajectories/{item_id}/review",
+            put(v3_review::save_trajectory_review),
+        )
+        .route("/api/v3/media/{*path}", get(v3_review::media))
+        .route("/api/v3/export/{kind}", get(v3_review::export_jsonl))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_user,
