@@ -1604,7 +1604,10 @@ mod tests {
         assert_eq!(image_size("wide.png", &wide_bytes), (800, 500));
 
         let mut jpeg_headers = HeaderMap::new();
-        jpeg_headers.insert(header::ACCEPT, HeaderValue::from_static("image/avif,image/webp,image/*,*/*;q=0.8"));
+        jpeg_headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("image/avif,image/webp,image/*,*/*;q=0.8"),
+        );
         let jpeg_crop = frame(
             State(state),
             Extension(user),

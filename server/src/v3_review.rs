@@ -318,15 +318,15 @@ pub async fn list_ssl(
         let rev = reviews.get(&uid).cloned();
         let is_reviewed = rev.is_some();
 
-        if let Some(ref rf) = region_f
-            && region != *rf
-        {
-            continue;
+        if let Some(ref rf) = region_f {
+            if region != *rf {
+                continue;
+            }
         }
-        if let Some(ref lf) = lighting_f
-            && lighting != *lf
-        {
-            continue;
+        if let Some(ref lf) = lighting_f {
+            if lighting != *lf {
+                continue;
+            }
         }
         match status_f {
             "unreviewed" if is_reviewed => continue,
@@ -479,15 +479,15 @@ pub async fn list_trajectories(
         let rev = reviews.get(&item_id).cloned();
         let is_reviewed = rev.is_some();
 
-        if let Some(ref cf) = city_f
-            && city != *cf
-        {
-            continue;
+        if let Some(ref cf) = city_f {
+            if city != *cf {
+                continue;
+            }
         }
-        if let Some(ref cof) = corridor_f
-            && corridor_id != *cof
-        {
-            continue;
+        if let Some(ref cof) = corridor_f {
+            if corridor_id != *cof {
+                continue;
+            }
         }
         match status_f {
             "unreviewed" if is_reviewed => continue,
